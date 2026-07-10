@@ -1,0 +1,374 @@
+{
+  "nodes": [
+    {
+      "nodeId": "sv-0",
+      "privateKey": "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+      "dbPath": "./data/sv-0.db",
+      "apiPort": 9180,
+      "minProfitWei": "1",
+      "maxAmountWei": "10000000000000000000",
+      "discountBps": 500,
+      "sourceChain": {
+        "chainId": 31337,
+        "name": "hardhat-source",
+        "rpcUrl": "http://127.0.0.1:8545",
+        "maxGasGwei": 100,
+        "confirmations": 0,
+        "highRiskConf": 0,
+        "mediumRiskConf": 0,
+        "lowRiskConf": 0,
+        "highRiskMultiplier": 1.0,
+        "mediumRiskMultiplier": 2.0,
+        "lowRiskMultiplier": 1.5
+      },
+      "targetChains": [
+        {
+          "chainId": 31338,
+          "name": "hardhat-target",
+          "rpcUrl": "http://127.0.0.1:8546",
+          "maxGasGwei": 100,
+          "confirmations": 2,
+          "highRiskConf": 1,
+          "mediumRiskConf": 1,
+          "lowRiskConf": 2,
+          "highRiskMultiplier": 2.0,
+          "mediumRiskMultiplier": 1.5,
+          "lowRiskMultiplier": 1.0
+        }
+      ],
+      "contracts": {
+        "orderBook": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+        "solverRegistry": "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
+        "verifier": "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0",
+        "fillVaults": {
+          "31338": "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9"
+        }
+      },
+      "peers": [
+        {
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "url": "http://127.0.0.1:9181",
+          "validatorIndex": 2
+        },
+        {
+          "address": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+          "url": "http://127.0.0.1:9182",
+          "validatorIndex": 3
+        },
+        {
+          "address": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+          "url": "http://127.0.0.1:9183",
+          "validatorIndex": 4
+        },
+        {
+          "address": "0x15d34AAf54267DB7D7C3635F12C1B5D2d26C4d50",
+          "url": "http://127.0.0.1:9184",
+          "validatorIndex": 5
+        }
+      ],
+      "threshold": 3,
+      "solverSelection": {
+        "enabled": true,
+        "claimWindowMs": 3000,
+        "minStakeForSelection": 0,
+        "minReputation": 1000
+      }
+    },
+    {
+      "nodeId": "sv-1",
+      "privateKey": "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+      "dbPath": "./data/sv-1.db",
+      "apiPort": 9181,
+      "minProfitWei": "1",
+      "maxAmountWei": "5000000000000000000",
+      "discountBps": 500,
+      "sourceChain": {
+        "chainId": 31337,
+        "name": "hardhat-source",
+        "rpcUrl": "http://127.0.0.1:8545",
+        "maxGasGwei": 80,
+        "confirmations": 0,
+        "highRiskConf": 0,
+        "mediumRiskConf": 0,
+        "lowRiskConf": 0,
+        "highRiskMultiplier": 1.0,
+        "mediumRiskMultiplier": 2.5,
+        "lowRiskMultiplier": 1.8
+      },
+      "targetChains": [
+        {
+          "chainId": 31338,
+          "name": "hardhat-target",
+          "rpcUrl": "http://127.0.0.1:8546",
+          "maxGasGwei": 80,
+          "confirmations": 2,
+          "highRiskConf": 1,
+          "mediumRiskConf": 1,
+          "lowRiskConf": 2,
+          "highRiskMultiplier": 2.0,
+          "mediumRiskMultiplier": 1.5,
+          "lowRiskMultiplier": 1.0
+        }
+      ],
+      "contracts": {
+        "orderBook": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+        "solverRegistry": "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
+        "verifier": "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0",
+        "fillVaults": {
+          "31338": "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9"
+        }
+      },
+      "peers": [
+        {
+          "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+          "url": "http://127.0.0.1:9180",
+          "validatorIndex": 1
+        },
+        {
+          "address": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+          "url": "http://127.0.0.1:9182",
+          "validatorIndex": 3
+        },
+        {
+          "address": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+          "url": "http://127.0.0.1:9183",
+          "validatorIndex": 4
+        },
+        {
+          "address": "0x15d34AAf54267DB7D7C3635F12C1B5D2d26C4d50",
+          "url": "http://127.0.0.1:9184",
+          "validatorIndex": 5
+        }
+      ],
+      "threshold": 3,
+      "solverSelection": {
+        "enabled": true,
+        "claimWindowMs": 3000,
+        "minStakeForSelection": 0,
+        "minReputation": 1000
+      }
+    },
+    {
+      "nodeId": "sv-2",
+      "privateKey": "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
+      "dbPath": "./data/sv-2.db",
+      "apiPort": 9182,
+      "minProfitWei": "1",
+      "maxAmountWei": "20000000000000000000",
+      "discountBps": 300,
+      "sourceChain": {
+        "chainId": 31337,
+        "name": "hardhat-source",
+        "rpcUrl": "http://127.0.0.1:8545",
+        "maxGasGwei": 120,
+        "confirmations": 0,
+        "highRiskConf": 0,
+        "mediumRiskConf": 0,
+        "lowRiskConf": 0,
+        "highRiskMultiplier": 1.0,
+        "mediumRiskMultiplier": 1.8,
+        "lowRiskMultiplier": 1.3
+      },
+      "targetChains": [
+        {
+          "chainId": 31338,
+          "name": "hardhat-target",
+          "rpcUrl": "http://127.0.0.1:8546",
+          "maxGasGwei": 120,
+          "confirmations": 2,
+          "highRiskConf": 1,
+          "mediumRiskConf": 1,
+          "lowRiskConf": 2,
+          "highRiskMultiplier": 2.0,
+          "mediumRiskMultiplier": 1.5,
+          "lowRiskMultiplier": 1.0
+        }
+      ],
+      "contracts": {
+        "orderBook": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+        "solverRegistry": "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
+        "verifier": "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0",
+        "fillVaults": {
+          "31338": "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9"
+        }
+      },
+      "peers": [
+        {
+          "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+          "url": "http://127.0.0.1:9180",
+          "validatorIndex": 1
+        },
+        {
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "url": "http://127.0.0.1:9181",
+          "validatorIndex": 2
+        },
+        {
+          "address": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+          "url": "http://127.0.0.1:9183",
+          "validatorIndex": 4
+        },
+        {
+          "address": "0x15d34AAf54267DB7D7C3635F12C1B5D2d26C4d50",
+          "url": "http://127.0.0.1:9184",
+          "validatorIndex": 5
+        }
+      ],
+      "threshold": 3,
+      "solverSelection": {
+        "enabled": true,
+        "claimWindowMs": 3000,
+        "minStakeForSelection": 0,
+        "minReputation": 1000
+      }
+    },
+    {
+      "nodeId": "sv-3",
+      "privateKey": "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",
+      "dbPath": "./data/sv-3.db",
+      "apiPort": 9183,
+      "minProfitWei": "1",
+      "maxAmountWei": "10000000000000000000",
+      "discountBps": 500,
+      "sourceChain": {
+        "chainId": 31337,
+        "name": "hardhat-source",
+        "rpcUrl": "http://127.0.0.1:8545",
+        "maxGasGwei": 100,
+        "confirmations": 0,
+        "highRiskConf": 0,
+        "mediumRiskConf": 0,
+        "lowRiskConf": 0,
+        "highRiskMultiplier": 1.0,
+        "mediumRiskMultiplier": 2.0,
+        "lowRiskMultiplier": 1.5
+      },
+      "targetChains": [
+        {
+          "chainId": 31338,
+          "name": "hardhat-target",
+          "rpcUrl": "http://127.0.0.1:8546",
+          "maxGasGwei": 100,
+          "confirmations": 2,
+          "highRiskConf": 1,
+          "mediumRiskConf": 1,
+          "lowRiskConf": 2,
+          "highRiskMultiplier": 2.0,
+          "mediumRiskMultiplier": 1.5,
+          "lowRiskMultiplier": 1.0
+        }
+      ],
+      "contracts": {
+        "orderBook": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+        "solverRegistry": "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
+        "verifier": "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0",
+        "fillVaults": {
+          "31338": "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9"
+        }
+      },
+      "peers": [
+        {
+          "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+          "url": "http://127.0.0.1:9180",
+          "validatorIndex": 1
+        },
+        {
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "url": "http://127.0.0.1:9181",
+          "validatorIndex": 2
+        },
+        {
+          "address": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+          "url": "http://127.0.0.1:9182",
+          "validatorIndex": 3
+        },
+        {
+          "address": "0x15d34AAf54267DB7D7C3635F12C1B5D2d26C4d50",
+          "url": "http://127.0.0.1:9184",
+          "validatorIndex": 5
+        }
+      ],
+      "threshold": 3,
+      "solverSelection": {
+        "enabled": true,
+        "claimWindowMs": 3000,
+        "minStakeForSelection": 0,
+        "minReputation": 1000
+      }
+    },
+    {
+      "nodeId": "sv-4",
+      "privateKey": "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",
+      "dbPath": "./data/sv-4.db",
+      "apiPort": 9184,
+      "minProfitWei": "1",
+      "maxAmountWei": "10000000000000000000",
+      "discountBps": 500,
+      "sourceChain": {
+        "chainId": 31337,
+        "name": "hardhat-source",
+        "rpcUrl": "http://127.0.0.1:8545",
+        "maxGasGwei": 100,
+        "confirmations": 0,
+        "highRiskConf": 0,
+        "mediumRiskConf": 0,
+        "lowRiskConf": 0,
+        "highRiskMultiplier": 1.0,
+        "mediumRiskMultiplier": 2.0,
+        "lowRiskMultiplier": 1.5
+      },
+      "targetChains": [
+        {
+          "chainId": 31338,
+          "name": "hardhat-target",
+          "rpcUrl": "http://127.0.0.1:8546",
+          "maxGasGwei": 100,
+          "confirmations": 2,
+          "highRiskConf": 1,
+          "mediumRiskConf": 1,
+          "lowRiskConf": 2,
+          "highRiskMultiplier": 2.0,
+          "mediumRiskMultiplier": 1.5,
+          "lowRiskMultiplier": 1.0
+        }
+      ],
+      "contracts": {
+        "orderBook": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+        "solverRegistry": "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
+        "verifier": "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0",
+        "fillVaults": {
+          "31338": "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9"
+        }
+      },
+      "peers": [
+        {
+          "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+          "url": "http://127.0.0.1:9180",
+          "validatorIndex": 1
+        },
+        {
+          "address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+          "url": "http://127.0.0.1:9181",
+          "validatorIndex": 2
+        },
+        {
+          "address": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+          "url": "http://127.0.0.1:9182",
+          "validatorIndex": 3
+        },
+        {
+          "address": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+          "url": "http://127.0.0.1:9183",
+          "validatorIndex": 4
+        }
+      ],
+      "threshold": 3,
+      "solverSelection": {
+        "enabled": true,
+        "claimWindowMs": 3000,
+        "minStakeForSelection": 0,
+        "minReputation": 1000
+      }
+    }
+  ]
+}
