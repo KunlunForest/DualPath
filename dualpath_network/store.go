@@ -32,7 +32,7 @@ func InitStore(path string) (*Store, error) {
 		token_addr     TEXT NOT NULL,
 		amount         TEXT NOT NULL,
 		fee            TEXT NOT NULL,
-		target_chain   INTEGER NOT NULL,
+		destination_chain   INTEGER NOT NULL,
 		recipient      TEXT NOT NULL,
 		solver         TEXT NOT NULL DEFAULT '',
 		status         TEXT NOT NULL DEFAULT 'PENDING',
@@ -45,6 +45,8 @@ func InitStore(path string) (*Store, error) {
 		filled_at      INTEGER DEFAULT 0,
 		settled_at     INTEGER DEFAULT 0,
 		timeout        INTEGER NOT NULL,
+		salt           TEXT NOT NULL DEFAULT '0',
+		epoch          INTEGER NOT NULL DEFAULT 0,
 		retry_count    INTEGER NOT NULL DEFAULT 0,
 		error          TEXT DEFAULT '',
 		updated_at     INTEGER NOT NULL
@@ -55,15 +57,20 @@ func InitStore(path string) (*Store, error) {
 		order_id       TEXT PRIMARY KEY,
 		user_addr      TEXT NOT NULL,
 		amount         TEXT NOT NULL,
-		target_chain   INTEGER NOT NULL,
+		destination_chain   INTEGER NOT NULL,
 		recipient      TEXT NOT NULL,
 		source_tx_hash TEXT NOT NULL,
 		source_block   INTEGER NOT NULL,
 		verified       INTEGER NOT NULL DEFAULT 0,
-		created_at     INTEGER NOT NULL
+		created_at     INTEGER NOT NULL,
+		token_addr     TEXT NOT NULL DEFAULT '',
+		fee            TEXT NOT NULL DEFAULT '0',
+		deadline       INTEGER NOT NULL DEFAULT 0,
+		salt           TEXT NOT NULL DEFAULT '0',
+		epoch          INTEGER NOT NULL DEFAULT 0
 	);
 
-	-- Validator-side: target chain fill events
+	-- Validator-side: destination chain fill events
 	CREATE TABLE IF NOT EXISTS fills (
 		order_id        TEXT PRIMARY KEY,
 		solver          TEXT NOT NULL,
@@ -112,7 +119,25 @@ func InitStore(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	for _, col := range []string{
+		"ALTER TABLE orders ADD COLUMN salt TEXT NOT NULL DEFAULT '0'",
+		"ALTER TABLE orders ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE locks ADD COLUMN token_addr TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE locks ADD COLUMN fee TEXT NOT NULL DEFAULT '0'",
+		"ALTER TABLE locks ADD COLUMN deadline INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE locks ADD COLUMN salt TEXT NOT NULL DEFAULT '0'",
+		"ALTER TABLE locks ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
+	} {
+		// Existing databases predate the stateless columns; ADD COLUMN fails on a
+		// column that is already there, which is the expected steady state.
+		db.Exec(col)
+	}
 
+	store := &Store{db: db}
+	if err := store.migrateObservations(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate observations: %w", err)
+	}
 	slog.Info("db initialized", "path", path)
 	return &Store{db: db}, nil
 }
@@ -124,14 +149,14 @@ func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) UpsertOrder(o *StoredOrder) error {
 	_, err := s.db.Exec(`
 		INSERT OR REPLACE INTO orders
-		(order_id, user_addr, token_addr, amount, fee, target_chain, recipient, solver,
+		(order_id, user_addr, token_addr, amount, fee, destination_chain, recipient, solver,
 		 status, source_tx_hash, source_block, fill_tx_hash, settle_tx_hash, signature,
-		 created_at, filled_at, settled_at, timeout, retry_count, error, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		o.OrderID, o.User, o.Token, o.Amount, o.Fee, o.TargetChain, o.Recipient, o.Solver,
+		 created_at, filled_at, settled_at, timeout, retry_count, error, updated_at, salt, epoch)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		o.OrderID, o.User, o.Token, o.Amount, o.Fee, o.DestinationChain, o.Recipient, o.Solver,
 		o.Status, o.SourceTxHash, o.SourceBlock, o.FillTxHash, o.SettleTxHash, o.Signature,
 		o.CreatedAt, o.FilledAt, o.SettledAt, o.Timeout, o.RetryCount, o.Error,
-		time.Now().Unix(),
+		time.Now().Unix(), o.Salt, o.Epoch,
 	)
 	return err
 }
@@ -139,13 +164,13 @@ func (s *Store) UpsertOrder(o *StoredOrder) error {
 func (s *Store) GetOrder(orderID string) (*StoredOrder, error) {
 	o := &StoredOrder{}
 	err := s.db.QueryRow(`
-		SELECT order_id, user_addr, token_addr, amount, fee, target_chain, recipient, solver,
+		SELECT order_id, user_addr, token_addr, amount, fee, destination_chain, recipient, solver,
 			   status, source_tx_hash, source_block, fill_tx_hash, settle_tx_hash, signature,
-			   created_at, filled_at, settled_at, timeout, retry_count, error
+			   created_at, filled_at, settled_at, timeout, retry_count, error, salt, epoch
 		FROM orders WHERE order_id = ?`, orderID).Scan(
-		&o.OrderID, &o.User, &o.Token, &o.Amount, &o.Fee, &o.TargetChain, &o.Recipient, &o.Solver,
+		&o.OrderID, &o.User, &o.Token, &o.Amount, &o.Fee, &o.DestinationChain, &o.Recipient, &o.Solver,
 		&o.Status, &o.SourceTxHash, &o.SourceBlock, &o.FillTxHash, &o.SettleTxHash, &o.Signature,
-		&o.CreatedAt, &o.FilledAt, &o.SettledAt, &o.Timeout, &o.RetryCount, &o.Error,
+		&o.CreatedAt, &o.FilledAt, &o.SettledAt, &o.Timeout, &o.RetryCount, &o.Error, &o.Salt, &o.Epoch,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -180,9 +205,9 @@ func (s *Store) FindOrdersByStatus(statuses []string) ([]*StoredOrder, error) {
 	}
 
 	query := fmt.Sprintf(`
-		SELECT order_id, user_addr, token_addr, amount, fee, target_chain, recipient, solver,
+		SELECT order_id, user_addr, token_addr, amount, fee, destination_chain, recipient, solver,
 			   status, source_tx_hash, source_block, fill_tx_hash, settle_tx_hash, signature,
-			   created_at, filled_at, settled_at, timeout, retry_count, error
+			   created_at, filled_at, settled_at, timeout, retry_count, error, salt, epoch
 		FROM orders WHERE status IN (%s)`, strings.Join(placeholders, ","))
 
 	rows, err := s.db.Query(query, args...)
@@ -195,9 +220,9 @@ func (s *Store) FindOrdersByStatus(statuses []string) ([]*StoredOrder, error) {
 	for rows.Next() {
 		o := &StoredOrder{}
 		if err := rows.Scan(
-			&o.OrderID, &o.User, &o.Token, &o.Amount, &o.Fee, &o.TargetChain, &o.Recipient, &o.Solver,
+			&o.OrderID, &o.User, &o.Token, &o.Amount, &o.Fee, &o.DestinationChain, &o.Recipient, &o.Solver,
 			&o.Status, &o.SourceTxHash, &o.SourceBlock, &o.FillTxHash, &o.SettleTxHash, &o.Signature,
-			&o.CreatedAt, &o.FilledAt, &o.SettledAt, &o.Timeout, &o.RetryCount, &o.Error,
+			&o.CreatedAt, &o.FilledAt, &o.SettledAt, &o.Timeout, &o.RetryCount, &o.Error, &o.Salt, &o.Epoch,
 		); err != nil {
 			return nil, err
 		}
@@ -211,10 +236,12 @@ func (s *Store) FindOrdersByStatus(statuses []string) ([]*StoredOrder, error) {
 func (s *Store) UpsertLock(l *StoredLock) error {
 	_, err := s.db.Exec(`
 		INSERT OR REPLACE INTO locks
-		(order_id, user_addr, amount, target_chain, recipient, source_tx_hash, source_block, verified, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		l.OrderID, l.User, l.Amount, l.TargetChain, l.Recipient,
+		(order_id, user_addr, amount, destination_chain, recipient, source_tx_hash, source_block, verified, created_at,
+		 token_addr, fee, deadline, salt, epoch)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		l.OrderID, l.User, l.Amount, l.DestinationChain, l.Recipient,
 		l.SourceTxHash, l.SourceBlock, l.Verified, l.CreatedAt,
+		l.Token, l.Fee, l.Deadline, l.Salt, l.Epoch,
 	)
 	return err
 }
@@ -222,10 +249,12 @@ func (s *Store) UpsertLock(l *StoredLock) error {
 func (s *Store) GetLock(orderID string) (*StoredLock, error) {
 	l := &StoredLock{}
 	err := s.db.QueryRow(`
-		SELECT order_id, user_addr, amount, target_chain, recipient, source_tx_hash, source_block, verified, created_at
+		SELECT order_id, user_addr, amount, destination_chain, recipient, source_tx_hash, source_block, verified, created_at,
+			   token_addr, fee, deadline, salt, epoch
 		FROM locks WHERE order_id = ?`, orderID).Scan(
-		&l.OrderID, &l.User, &l.Amount, &l.TargetChain, &l.Recipient,
+		&l.OrderID, &l.User, &l.Amount, &l.DestinationChain, &l.Recipient,
 		&l.SourceTxHash, &l.SourceBlock, &l.Verified, &l.CreatedAt,
+		&l.Token, &l.Fee, &l.Deadline, &l.Salt, &l.Epoch,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -235,7 +264,8 @@ func (s *Store) GetLock(orderID string) (*StoredLock, error) {
 
 func (s *Store) GetPendingLocks() ([]*StoredLock, error) {
 	rows, err := s.db.Query(`
-		SELECT order_id, user_addr, amount, target_chain, recipient, source_tx_hash, source_block, verified, created_at
+		SELECT order_id, user_addr, amount, destination_chain, recipient, source_tx_hash, source_block, verified, created_at,
+			   token_addr, fee, deadline, salt, epoch
 		FROM locks WHERE verified = 0 ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
@@ -245,8 +275,9 @@ func (s *Store) GetPendingLocks() ([]*StoredLock, error) {
 	var locks []*StoredLock
 	for rows.Next() {
 		l := &StoredLock{}
-		if err := rows.Scan(&l.OrderID, &l.User, &l.Amount, &l.TargetChain, &l.Recipient,
-			&l.SourceTxHash, &l.SourceBlock, &l.Verified, &l.CreatedAt); err != nil {
+		if err := rows.Scan(&l.OrderID, &l.User, &l.Amount, &l.DestinationChain, &l.Recipient,
+			&l.SourceTxHash, &l.SourceBlock, &l.Verified, &l.CreatedAt,
+			&l.Token, &l.Fee, &l.Deadline, &l.Salt, &l.Epoch); err != nil {
 			return nil, err
 		}
 		locks = append(locks, l)

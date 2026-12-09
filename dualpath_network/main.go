@@ -2,12 +2,10 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
-	"math/big"
 	"os"
 	"os/signal"
 	"strings"
@@ -15,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 )
@@ -25,14 +23,14 @@ import (
 // It runs both engines in a single process with shared event indexing and database.
 // Settlement proofs use gossip + threshold signatures — no HotStuff dependency.
 type DualPathNode struct {
-	cfg       DualPathNodeConfig
-	store     *Store
-	fromAddr  common.Address
+	cfg          DualPathNodeConfig
+	store        *Store
+	fromAddr     common.Address
 	validatorSet map[string]uint64 // address → index
 
 	// Shared chain clients
-	sourceClient  *ethclient.Client
-	targetClients map[uint64]*ethclient.Client
+	sourceClient       *ethclient.Client
+	destinationClients map[uint64]*ethclient.Client
 
 	// Engines
 	solver    *SolverEngine
@@ -47,6 +45,7 @@ type DualPathNode struct {
 func main() {
 	configPath := flag.String("config", "config.json", "path to config file")
 	logLevel := flag.String("log", "info", "log level: debug, info, warn, error")
+	printPolicy := flag.Bool("print-policy", false, "print canonical finality policy hash without connecting or signing")
 	flag.Parse()
 
 	InitLogger(*logLevel)
@@ -58,8 +57,20 @@ func main() {
 	}
 
 	// Support multi-node single-process mode
-	var multi struct{ Nodes []DualPathNodeConfig `json:"nodes"` }
+	var multi struct {
+		Nodes []DualPathNodeConfig `json:"nodes"`
+	}
 	if err := json.Unmarshal(data, &multi); err == nil && len(multi.Nodes) > 0 {
+		if *printPolicy {
+			for _, c := range multi.Nodes {
+				h, e := c.FinalityPolicyHash()
+				if e != nil {
+					panic(e)
+				}
+				fmt.Println(c.NodeID, h.Hex())
+			}
+			return
+		}
 		runMulti(multi.Nodes)
 		return
 	}
@@ -68,6 +79,14 @@ func main() {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		slog.Error("parse config", "error", err)
 		os.Exit(1)
+	}
+	if *printPolicy {
+		h, e := cfg.FinalityPolicyHash()
+		if e != nil {
+			panic(e)
+		}
+		fmt.Println(h.Hex())
+		return
 	}
 	runSingle(cfg)
 }
@@ -129,6 +148,9 @@ func runMulti(nodes []DualPathNodeConfig) {
 // ========== Constructor ==========
 
 func NewDualPathNode(cfg DualPathNodeConfig) (*DualPathNode, error) {
+	if cfg.PrivateKey == "" && cfg.PrivateKeyEnv != "" {
+		cfg.PrivateKey = os.Getenv(cfg.PrivateKeyEnv)
+	}
 	// Parse private key
 	pk, err := crypto.HexToECDSA(strings.TrimPrefix(cfg.PrivateKey, "0x"))
 	if err != nil {
@@ -142,6 +164,23 @@ func NewDualPathNode(cfg DualPathNodeConfig) (*DualPathNode, error) {
 		return nil, fmt.Errorf("connect source chain %s: %w", cfg.SourceChain.RpcURL, err)
 	}
 
+	actualID, err := srcClient.ChainID(context.Background())
+	if err != nil || !actualID.IsUint64() || actualID.Uint64() != cfg.SourceChain.ChainID {
+		srcClient.Close()
+		return nil, fmt.Errorf("source RPC chain ID mismatch: %v", err)
+	}
+	if _, err := cfg.FinalityPolicyHash(); err != nil {
+		srcClient.Close()
+		return nil, err
+	}
+	if cfg.Committee == nil {
+		srcClient.Close()
+		return nil, fmt.Errorf("committee configuration required: the V2 certificate path is the only settlement path")
+	}
+	if err := validateDeploymentBlock(context.Background(), srcClient, common.HexToAddress(cfg.Contracts.OrderBook), cfg.SourceChain.DeploymentBlock); err != nil {
+		srcClient.Close()
+		return nil, err
+	}
 	// Contract bindings (source chain)
 	orderBook, err := NewOrderBook(cfg.Contracts.OrderBook, srcClient)
 	if err != nil {
@@ -151,24 +190,29 @@ func NewDualPathNode(cfg DualPathNodeConfig) (*DualPathNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bind SolverRegistry: %w", err)
 	}
-	verifier, err := NewVerifier(cfg.Contracts.Verifier, srcClient)
-	if err != nil {
-		return nil, fmt.Errorf("bind Verifier: %w", err)
-	}
 
-	// Target chain clients + FillVault bindings
-	targetClients := make(map[uint64]*ethclient.Client)
+	// Destination chain clients + FillVault bindings
+	destinationClients := make(map[uint64]*ethclient.Client)
 	fillVaults := make(map[uint64]*FillVaultContract)
-	for _, tc := range cfg.TargetChains {
+	for _, tc := range cfg.DestinationChains {
 		client, err := ethclient.Dial(tc.RpcURL)
 		if err != nil {
-			return nil, fmt.Errorf("connect target chain %d (%s): %w", tc.ChainID, tc.RpcURL, err)
+			return nil, fmt.Errorf("connect destination chain %d (%s): %w", tc.ChainID, tc.RpcURL, err)
 		}
-		targetClients[tc.ChainID] = client
+		actualID, err := client.ChainID(context.Background())
+		if err != nil || !actualID.IsUint64() || actualID.Uint64() != tc.ChainID {
+			client.Close()
+			return nil, fmt.Errorf("destination RPC chain ID mismatch: %v", err)
+		}
+		destinationClients[tc.ChainID] = client
 
 		fpAddr, ok := cfg.Contracts.FillVaults[tc.ChainID]
 		if !ok {
 			return nil, fmt.Errorf("no FillVault address for chain %d", tc.ChainID)
+		}
+		if err := validateDeploymentBlock(context.Background(), client, common.HexToAddress(fpAddr), tc.DeploymentBlock); err != nil {
+			client.Close()
+			return nil, err
 		}
 		fp, err := NewFillVault(fpAddr, client)
 		if err != nil {
@@ -195,26 +239,26 @@ func NewDualPathNode(cfg DualPathNodeConfig) (*DualPathNode, error) {
 	}
 
 	sv := &DualPathNode{
-		cfg:           cfg,
-		store:         store,
-		fromAddr:      fromAddr,
-		validatorSet:  validatorSet,
-		sourceClient:  srcClient,
-		targetClients: targetClients,
-		ctx:           ctx,
-		cancel:        cancel,
+		cfg:                cfg,
+		store:              store,
+		fromAddr:           fromAddr,
+		validatorSet:       validatorSet,
+		sourceClient:       srcClient,
+		destinationClients: destinationClients,
+		ctx:                ctx,
+		cancel:             cancel,
 	}
 
 	// Create solver engine
 	sv.solver = NewSolverEngine(
-		cfg, store, srcClient, targetClients,
-		orderBook, fillVaults, registry, verifier,
+		cfg, store, srcClient, destinationClients,
+		orderBook, fillVaults, registry,
 		pk, fromAddr, ctx,
 	)
 
 	// Create validator engine
 	sv.validator, err = NewValidatorEngine(
-		cfg, store, srcClient, targetClients,
+		cfg, store, srcClient, destinationClients,
 		orderBook, registry, fillVaults,
 		pk, fromAddr, ctx,
 	)
@@ -222,6 +266,7 @@ func NewDualPathNode(cfg DualPathNodeConfig) (*DualPathNode, error) {
 		return nil, fmt.Errorf("create validator engine: %w", err)
 	}
 
+	sv.solver.validator = sv.validator
 
 	// Wire callbacks: validator → solver (settlement proof delivery)
 	sv.validator.SetSettlementProofCallback(sv.solver.OnSettlementProofReady)
@@ -246,6 +291,8 @@ func NewDualPathNode(cfg DualPathNodeConfig) (*DualPathNode, error) {
 // ========== Start ==========
 
 func (sv *DualPathNode) Start() error {
+	sv.wg.Add(1)
+	go func() { defer sv.wg.Done(); sv.solver.reconcileLoop() }()
 	slog.Info("dualpath node starting",
 		"id", sv.cfg.NodeID,
 		"address", sv.fromAddr.Hex(),
@@ -279,9 +326,10 @@ func (sv *DualPathNode) Stop() {
 	slog.Info("dualpath node stopping", "id", sv.cfg.NodeID)
 	sv.cancel()
 	sv.validator.Stop()
+	sv.solver.stopSettlement()
 	sv.wg.Wait()
 	sv.sourceClient.Close()
-	for _, c := range sv.targetClients {
+	for _, c := range sv.destinationClients {
 		c.Close()
 	}
 	sv.store.Close()
@@ -294,114 +342,72 @@ func (sv *DualPathNode) Stop() {
 // them to both the solver engine and validator engine.
 func (sv *DualPathNode) indexSourceEvents() {
 	defer sv.wg.Done()
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+
+	// 2026-10-14 latency fix: this is THE dominant lock-detection path for T_exec.
+	// It used to poll every 2 s, which set a hard ~1-2 s floor on lock detection.
+	// Subscribe to new heads instead (falls back to 2 s polling when the RPC
+	// endpoint is HTTP-only and does not support subscriptions).
+	heads, stop := headEvents(sv.ctx, sv.sourceClient, 2*time.Second)
+	defer stop()
 
 	for {
 		select {
 		case <-sv.ctx.Done():
 			return
-		case <-ticker.C:
+		case _, ok := <-heads:
+			if !ok {
+				return
+			}
 			sv.pollSourceOrderLocked()
 		}
 	}
 }
 
 func (sv *DualPathNode) pollSourceOrderLocked() {
-	lastBlock := sv.store.GetLastBlock(sv.cfg.SourceChain.ChainID)
-	header, err := sv.sourceClient.HeaderByNumber(sv.ctx, nil)
+	err := scanCanonical(sv.ctx, sv.store, sv.sourceClient, sv.cfg.SourceChain, sv.solver.orderBook.Address(), sv.solver.orderBook.ABI().Events["OrderLocked"].ID,
+		func(l types.Log) (observedEvent, error) {
+			ev, err := ParseOrderLocked(sv.solver.orderBook.ABI(), l)
+			if err != nil {
+				return observedEvent{}, err
+			}
+			// 2026-11-23 stateless: the event carries every order term, so this is the
+			// authoritative record of the order; there is no on-chain order to compare
+			// it against, and a settlement that disagrees with it cannot be built.
+			now := time.Now().Unix()
+			order := &StoredOrder{
+				OrderID:          ev.OrderID,
+				User:             ev.User,
+				Token:            ev.Token,
+				Amount:           ev.Amount.String(),
+				Fee:              ev.Fee.String(),
+				DestinationChain: ev.DestinationChain,
+				Recipient:        ev.Recipient,
+				Status:           StatusPending,
+				SourceTxHash:     ev.TxHash,
+				SourceBlock:      ev.BlockNum,
+				CreatedAt:        now,
+				Timeout:          int64(ev.Deadline),
+				Salt:             ev.Salt.String(),
+				Epoch:            ev.Epoch,
+			}
+			lock := &StoredLock{
+				OrderID:          ev.OrderID,
+				User:             ev.User,
+				Amount:           order.Amount,
+				DestinationChain: ev.DestinationChain,
+				Recipient:        ev.Recipient,
+				SourceTxHash:     ev.TxHash,
+				SourceBlock:      ev.BlockNum,
+				CreatedAt:        now,
+				Token:            ev.Token,
+				Fee:              order.Fee,
+				Deadline:         int64(ev.Deadline),
+				Salt:             order.Salt,
+				Epoch:            ev.Epoch,
+			}
+			return observedEvent{Kind: "lock", OrderID: ev.OrderID, Order: order, Lock: lock}, nil
+		}, func(e observedEvent) { sv.solver.EnqueueOrder(e.Order); sv.validator.NotifyLock(e.OrderID) })
 	if err != nil {
-		slog.Warn("indexer: get source header", "error", err)
-		return
-	}
-	currentBlock := header.Number.Uint64()
-	if lastBlock == 0 && currentBlock > 50 {
-		lastBlock = currentBlock - 50
-	}
-	if currentBlock <= lastBlock {
-		return
-	}
-
-	eventSig := sv.solver.orderBook.ABI().Events["OrderLocked"].ID
-	query := ethereum.FilterQuery{
-		FromBlock: new(big.Int).SetUint64(lastBlock + 1),
-		ToBlock:   new(big.Int).SetUint64(currentBlock),
-		Addresses: []common.Address{sv.solver.orderBook.Address()},
-		Topics:    [][]common.Hash{{eventSig}},
-	}
-
-	logs, err := sv.sourceClient.FilterLogs(sv.ctx, query)
-	if err != nil {
-		slog.Warn("indexer: filter source logs", "error", err)
-		return
-	}
-
-	for _, log := range logs {
-		eventKey := fmt.Sprintf("src:%d:%s:%d", sv.cfg.SourceChain.ChainID, log.TxHash.Hex(), log.Index)
-		if sv.store.IsEventProcessed(eventKey) {
-			continue
-		}
-
-		ev, err := ParseOrderLocked(sv.solver.orderBook.ABI(), log)
-		if err != nil {
-			continue
-		}
-
-		// Build order from on-chain data
-		orderID := common.HexToHash(ev.OrderID)
-		onChain, err := sv.solver.orderBook.GetOrder(orderID)
-		if err != nil {
-			continue
-		}
-
-		recipient := "0x" + hex.EncodeToString(onChain.Recipient[:])
-		token := onChain.Token.Hex()
-
-		order := &StoredOrder{
-			OrderID:      ev.OrderID,
-			User:         onChain.User.Hex(),
-			Token:        token,
-			Amount:       onChain.Amount.String(),
-			Fee:          onChain.Fee.String(),
-			TargetChain:  onChain.TargetChain.Uint64(),
-			Recipient:    recipient,
-			Solver:       onChain.Solver.Hex(),
-			Status:       StatusPending,
-			SourceTxHash: ev.TxHash,
-			SourceBlock:  ev.BlockNum,
-			CreatedAt:    time.Now().Unix(),
-			Timeout:      onChain.Timeout.Int64(),
-		}
-
-		sv.store.UpsertOrder(order)
-		sv.store.MarkEventProcessed(eventKey, ev.OrderID)
-
-		// Feed to solver engine
-		sv.solver.EnqueueOrder(order)
-
-		// Also create StoredLock for validator engine matching
-		// (shared indexer — events read once, fed to both engines)
-		lock := &StoredLock{
-			OrderID:      ev.OrderID,
-			User:         onChain.User.Hex(),
-			Amount:       onChain.Amount.String(),
-			TargetChain:  onChain.TargetChain.Uint64(),
-			Recipient:    recipient,
-			SourceTxHash: ev.TxHash,
-			SourceBlock:  ev.BlockNum,
-			CreatedAt:    time.Now().Unix(),
-		}
-		sv.store.UpsertLock(lock)
-		sv.validator.NotifyLock(ev.OrderID)
-
-		slog.Info("[OVERHEAD] lock_detected", "orderId", shortID(ev.OrderID), "ts", time.Now().UnixMicro())
-					slog.Info("indexer: new order locked",
-			"orderId", shortID(ev.OrderID),
-			"amount", onChain.Amount.String(),
-		)
-	}
-
-	if currentBlock > lastBlock {
-		sv.store.SetLastBlock(sv.cfg.SourceChain.ChainID, currentBlock)
+		slog.Warn("source observer", "error", err)
 	}
 }

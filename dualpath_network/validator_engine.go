@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 )
 
@@ -28,45 +29,51 @@ import (
 // proofs are NOT pushed via HTTP to solvers. Instead, the OnBlockDecided callback
 // checks if a settled cert belongs to the local solver and extracts the proof locally.
 type ValidatorEngine struct {
-	cfg DualPathNodeConfig
-	store *Store
+	cfg       DualPathNodeConfig
+	committee *committeeClient
+	store     *Store
 
 	// Chain clients (shared with SolverEngine)
-	sourceClient  *ethclient.Client
-	targetClients map[uint64]*ethclient.Client
+	sourceClient       *ethclient.Client
+	destinationClients map[uint64]*ethclient.Client
 
 	// Contract ABIs (for event parsing)
-	orderBookInfo   *OrderBookContract
-	solverRegistry  *SolverRegistryContract
-	fillVaultInfos   map[uint64]*FillVaultContract
+	orderBookInfo  *OrderBookContract
+	solverRegistry *SolverRegistryContract
+	fillVaultInfos map[uint64]*FillVaultContract
 
 	// Identity
 	privateKey *ecdsa.PrivateKey
 	fromAddr   common.Address
 
-	// Validator set: address (lowercase hex) → validator index
+	// Validator set: address (lowercase hex) 鈫?validator index
 	validatorSet map[string]uint64
 
 	// Pending unmatched events
-	pendingLockIDs    map[string]bool
-	pendingFillIDs    map[string]bool
+	pendingLockIDs map[string]bool
+	pendingFillIDs map[string]bool
 
 	// Claim-based solver selection: solvers opt-in after risk assessment,
 	// validators collect claims, then select the best from among claimants.
-	pendingClaims   map[string]map[string]*OrderClaim // orderId → solverAddr → claim
-	claimWindowOpen map[string]int64                   // orderId → windowStartUnixMs
+	pendingClaims   map[string]map[string]*OrderClaim // orderId 鈫?solverAddr 鈫?claim
+	claimWindowOpen map[string]int64                  // orderId 鈫?windowStartUnixMs
 	claimsMu        sync.Mutex
+	// 2026-10-14: 最近一次 claim 到达时刻（orderId → unix ms）。
+	// 用它做"静默判定"：claims 停止到达后再等 quietMs 才关闭窗口，
+	// 取代"第一个 claim 到达 + 固定等待"——后者会让各验证者看到不同的 claim 子集，
+	// 选出的赢家不一致，门限签名永远凑不齐同一个赢家，assignSolver 因此不落链。
+	claimLastAt map[string]int64
 
 	// Winner selection: validators sign the selected winner (reuses SolverAssignment gossip)
-	selectionSigs map[string]*assignmentState // orderId → assignmentState
+	selectionSigs map[string]map[string]*assignmentState // orderId 鈫?assignmentState
 	selectionMu   sync.Mutex
 
 	// Fast path: winner confirmation signatures
-	fastPathSigs map[string]map[string]string // orderId → signerAddr → sigHex
+	fastPathSigs map[string]map[string]string // orderId 鈫?signerAddr 鈫?sigHex
 	fastPathMu   sync.Mutex
 
 	// Settlement proof: gossip + threshold signatures (replaces HotStuff BFT)
-	settlementSigs map[string]*settlementSigState // orderId → state
+	settlementSigs map[string]*settlementSigState // orderId 鈫?state
 	settlementMu   sync.Mutex
 
 	// Callback to solver engine when this node is assigned
@@ -82,16 +89,16 @@ type ValidatorEngine struct {
 	// GetSolverEndpoint returns empty (registration TX not yet confirmed, ~12s delay).
 	localEndpointFn func() string
 
-	mu     sync.Mutex
-	ctx    context.Context
-	wg     sync.WaitGroup
+	mu  sync.Mutex
+	ctx context.Context
+	wg  sync.WaitGroup
 }
 
 func NewValidatorEngine(
 	cfg DualPathNodeConfig,
 	store *Store,
 	sourceClient *ethclient.Client,
-	targetClients map[uint64]*ethclient.Client,
+	destinationClients map[uint64]*ethclient.Client,
 	orderBook *OrderBookContract,
 	solverRegistry *SolverRegistryContract,
 	fillVaults map[uint64]*FillVaultContract,
@@ -109,29 +116,35 @@ func NewValidatorEngine(
 	}
 
 	ve := &ValidatorEngine{
-		cfg:             cfg,
-		store:           store,
-		sourceClient:    sourceClient,
-		targetClients:   targetClients,
-		orderBookInfo:   orderBook,
-		solverRegistry:  solverRegistry,
-		fillVaultInfos:   fillVaults,
-		privateKey:      privateKey,
-		fromAddr:        fromAddr,
-		validatorSet:    validatorSet,
-		pendingLockIDs:    make(map[string]bool),
-		pendingFillIDs:    make(map[string]bool),
-		pendingClaims:    make(map[string]map[string]*OrderClaim),
-		claimWindowOpen:  make(map[string]int64),
-		selectionSigs:    make(map[string]*assignmentState),
-		fastPathSigs:    make(map[string]map[string]string),
+		cfg:                cfg,
+		store:              store,
+		sourceClient:       sourceClient,
+		destinationClients: destinationClients,
+		orderBookInfo:      orderBook,
+		solverRegistry:     solverRegistry,
+		fillVaultInfos:     fillVaults,
+		privateKey:         privateKey,
+		fromAddr:           fromAddr,
+		validatorSet:       validatorSet,
+		pendingLockIDs:     make(map[string]bool),
+		pendingFillIDs:     make(map[string]bool),
+		pendingClaims:      make(map[string]map[string]*OrderClaim),
+		claimWindowOpen:    make(map[string]int64),
+		claimLastAt:        make(map[string]int64),
+		selectionSigs:      make(map[string]map[string]*assignmentState),
+		fastPathSigs:       make(map[string]map[string]string),
 
 		settlementSigs: make(map[string]*settlementSigState),
-		ctx:             ctx,
+		ctx:            ctx,
 	}
 
-
-
+	if cfg.Committee != nil {
+		var err error
+		ve.committee, err = newCommitteeClient(ctx, cfg, sourceClient, fromAddr)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return ve, nil
 }
 
@@ -159,7 +172,7 @@ func (ve *ValidatorEngine) SetFastPathSigCallback(
 }
 
 // NotifyLock is called by the shared event indexer when a new OrderLocked event
-// is detected. Opens the claim window — solvers who pass risk assessment will
+// is detected. Opens the claim window 鈥?solvers who pass risk assessment will
 // submit OrderClaims within the window. Validators collect claims and select winner.
 func (ve *ValidatorEngine) NotifyLock(orderID string) {
 	ve.mu.Lock()
@@ -191,6 +204,10 @@ func (ve *ValidatorEngine) StoreFastPathSig(orderID, signer, sigHex string) int 
 // ========== Start / Stop ==========
 
 func (ve *ValidatorEngine) Start() error {
+	if ve.committee != nil {
+		ve.wg.Add(1)
+		go ve.committeeLoop()
+	}
 	slog.Info("validator engine starting", "address", ve.fromAddr.Hex())
 
 	// Recover pending events
@@ -204,23 +221,23 @@ func (ve *ValidatorEngine) Start() error {
 	}
 	slog.Info("validator: recovered pending", "locks", len(locks), "fills", len(fills))
 
-	// Target chain event listeners (source chain events are fed by shared indexer via NotifyLock)
-	for chainID := range ve.targetClients {
+	// Destination chain event listeners (source chain events are fed by shared indexer via NotifyLock)
+	for chainID := range ve.destinationClients {
 		ve.wg.Add(1)
-		go ve.listenTargetEvents(chainID)
+		go ve.listenDestinationEvents(chainID)
 	}
 
 	// Matching engine
 	ve.wg.Add(1)
 	go ve.matchLoop()
 
-	// Fast path: ClaimFinalized events
-	ve.wg.Add(1)
-	go ve.listenSourceClaimFinalized()
-
-	// Fast path: periodic confirmWinner submission
-	ve.wg.Add(1)
-	go ve.fastPathLoop()
+	// 2026-10-25: 已移除 "Fast path: ClaimFinalized 监听 + confirmWinner 提交" 两个 loop。
+	// 原因：OrderBook 在合并结算改造中删除了 ClaimFinalized 事件，这两个 loop 读的是
+	// ABI 里不存在的 event（拿到零哈希），因此永远匹配不到日志 —— winnerConfirmed
+	// 在生产中恒为 false，用户可在"已垫付但证书未落链"的窗口内 refund（P0-3）。
+	// 现在 winnerConfirmed 由 OrderBook.assignSolver 直接写入，快速路径已无必要。
+	// 下面保留 listenSourceClaimFinalized/fastPathLoop/trySubmitConfirmWinner/submitConfirmWinner
+	// 的函数体仅作历史对照，不再启动。
 
 	// Solver selection: claim-based (solvers opt-in after risk assessment)
 	if ve.cfg.SolverSelection != nil && ve.cfg.SolverSelection.Enabled {
@@ -254,93 +271,88 @@ func (ve *ValidatorEngine) Stop() {
 	slog.Info("validator engine stopped")
 }
 
-func (ve *ValidatorEngine) listenTargetEvents(chainID uint64) {
-	defer ve.wg.Done()
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+// headEvents returns a channel of new-block notifications.
+//
+// 2026-10-14 latency fix: every on-chain listener used to be a 2 s polling ticker.
+// That is hidden by a 12 s block interval, but on a 2 s chain each poll costs almost
+// a full interval. We now subscribe to new heads and fall back to polling only when
+// subscriptions are unavailable (e.g. the in-process simulated backend).
+func headEvents(ctx context.Context, client *ethclient.Client, fallback time.Duration) (<-chan *types.Header, func()) {
+	out := make(chan *types.Header, 32)
+	if sub, err := client.SubscribeNewHead(ctx, out); err == nil {
+		return out, sub.Unsubscribe
+	} else {
+		slog.Warn("subscribe new head failed, falling back to polling", "error", err, "interval", fallback)
+	}
 
-	client := ve.targetClients[chainID]
+	ch := make(chan *types.Header, 1)
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(fallback)
+		defer t.Stop()
+		defer close(ch)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case <-t.C:
+				if h, err := client.HeaderByNumber(ctx, nil); err == nil && h != nil {
+					select {
+					case ch <- h:
+					default:
+					}
+				}
+			}
+		}
+	}()
+	return ch, func() { close(stop) }
+}
+
+func (ve *ValidatorEngine) listenDestinationEvents(chainID uint64) {
+	defer ve.wg.Done()
+
+	client := ve.destinationClients[chainID]
 	fp := ve.fillVaultInfos[chainID]
+
+	heads, stop := headEvents(ve.ctx, client, 2*time.Second)
+	defer stop()
 
 	for {
 		select {
 		case <-ve.ctx.Done():
 			return
-		case <-ticker.C:
-			ve.pollTargetEvents(chainID, client, fp)
+		case _, ok := <-heads:
+			if !ok {
+				return
+			}
+			ve.pollDestinationEvents(chainID, client, fp)
 		}
 	}
 }
 
-func (ve *ValidatorEngine) pollTargetEvents(chainID uint64, client *ethclient.Client, fp *FillVaultContract) {
-	lastBlock := ve.store.GetLastBlock(chainID)
-	header, err := client.HeaderByNumber(ve.ctx, nil)
+func (ve *ValidatorEngine) pollDestinationEvents(chainID uint64, client *ethclient.Client, fp *FillVaultContract) {
+	chain, ok := ve.cfg.chainConfig(chainID)
+	if !ok {
+		return
+	}
+	err := scanCanonical(ve.ctx, ve.store, client, chain, fp.address, fp.ABI().Events["OrderFilled"].ID,
+		func(l types.Log) (observedEvent, error) {
+			ev, err := ParseOrderFilled(fp.ABI(), l)
+			if err != nil {
+				return observedEvent{}, err
+			}
+			fill := &StoredFill{OrderID: ev.OrderID, Solver: ev.Solver, Token: ev.Token, Amount: ev.Amount.String(), Recipient: ev.Recipient, SourceChainID: ev.SourceChainID, FillTxHash: ev.FillTxHash, FillBlock: ev.BlockNum, FillTx: ev.TxHash, CreatedAt: time.Now().Unix()}
+			return observedEvent{Kind: "fill", OrderID: ev.OrderID, Fill: fill}, nil
+		}, func(e observedEvent) {
+			ve.mu.Lock()
+			ve.pendingFillIDs[e.OrderID] = true
+			ve.pendingLockIDs[e.OrderID] = true
+			ve.mu.Unlock()
+		})
 	if err != nil {
-		slog.Warn("validator: get target header", "chain", chainID, "error", err)
-		return
-	}
-	currentBlock := header.Number.Uint64()
-	if lastBlock == 0 && currentBlock > 50 {
-		lastBlock = currentBlock - 50
-	}
-	if currentBlock <= lastBlock {
-		return
-	}
-
-	fromBlock := lastBlock + 1
-	toBlock := currentBlock
-
-	eventSig := fp.ABI().Events["OrderFilled"].ID
-	query := ethereum.FilterQuery{
-		FromBlock: new(big.Int).SetUint64(fromBlock),
-		ToBlock:   new(big.Int).SetUint64(toBlock),
-		Addresses: []common.Address{fp.address},
-		Topics:    [][]common.Hash{{eventSig}},
-	}
-
-	logs, err := client.FilterLogs(ve.ctx, query)
-	if err != nil {
-		slog.Warn("validator: filter target logs", "chain", chainID, "error", err)
-		return
-	}
-
-	for _, l := range logs {
-		eventKey := fmt.Sprintf("tgt:%d:%s:%d", chainID, l.TxHash.Hex(), l.Index)
-		if ve.store.IsEventProcessed(eventKey) {
-			continue
-		}
-		ev, err := ParseOrderFilled(fp.ABI(), l)
-		if err != nil {
-			slog.Warn("validator: parse OrderFilled", "error", err)
-			continue
-		}
-
-		fill := &StoredFill{
-			OrderID:       ev.OrderID,
-			Solver:        ev.Solver,
-			Token:         ev.Token,
-			Amount:        ev.Amount.String(),
-			Recipient:     ev.Recipient,
-			SourceChainID: ev.SourceChainID,
-			FillTxHash:    ev.FillTxHash,
-			FillBlock:     ev.BlockNum,
-			FillTx:        ev.TxHash,
-			CreatedAt:     time.Now().Unix(),
-		}
-		ve.store.UpsertFill(fill)
-		ve.store.MarkEventProcessed(eventKey, ev.OrderID)
-
-		ve.mu.Lock()
-		ve.pendingFillIDs[ev.OrderID] = true
-		ve.mu.Unlock()
-
-		slog.Info("[OVERHEAD] fill_detected", "orderId", shortID(ev.OrderID), "ts", time.Now().UnixMicro())
-					slog.Info("validator: fill event", "orderId", shortID(ev.OrderID), "chain", chainID,
-			"solver", ev.Solver[:10]+"...")
-	}
-
-	if toBlock > fromBlock || len(logs) > 0 {
-		ve.store.SetLastBlock(chainID, toBlock)
+		slog.Warn("destination observer", "chain", chainID, "error", err)
 	}
 }
 
@@ -348,7 +360,8 @@ func (ve *ValidatorEngine) pollTargetEvents(chainID uint64, client *ethclient.Cl
 
 func (ve *ValidatorEngine) matchLoop() {
 	defer ve.wg.Done()
-	ticker := time.NewTicker(3 * time.Second)
+	// 100 ms（原 3 s）：匹配只在本地 map 上做，收紧粒度几乎零成本，却是 T_settle 的主要串行段
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
@@ -380,15 +393,11 @@ func (ve *ValidatorEngine) matchAndOffer() {
 
 		if !ve.verifyMatch(lock, fill) {
 			slog.Warn("validator: match failed", "orderId", shortID(orderID))
-			ve.mu.Lock()
-			delete(ve.pendingLockIDs, orderID)
-			delete(ve.pendingFillIDs, orderID)
-			ve.mu.Unlock()
 			continue
 		}
 
 		slog.Info("[OVERHEAD] match_complete", "orderId", shortID(orderID), "ts", time.Now().UnixMicro())
-			slog.Info("validator: match verified, signing settlement",
+		slog.Info("validator: match verified, signing settlement",
 			"orderId", shortID(orderID),
 			"lockAmt", lock.Amount,
 			"fillAmt", fill.Amount,
@@ -423,54 +432,61 @@ func (ve *ValidatorEngine) matchAndOffer() {
 			LockAmount: lock.Amount,
 			FillAmount: fill.Amount,
 			User:       lock.User,
-			Recipient:  fill.Recipient,
-			Endpoint:   endpoint,
+			Recipient:  lock.Recipient,
+			// 2026-10-27 (P0-1): bind the *source-chain* recipient (bytes32) and the
+			// destination chain id, not the destination-chain fill fields. The
+			// verifier recomputes the digest from the order struct, so the signer
+			// must commit to exactly those values.
+			DestinationChain: lock.DestinationChain,
+			Endpoint:         endpoint,
 		}
 
-		ve.store.MarkLockVerified(orderID)
-		ve.store.MarkFillVerified(orderID)
+		if !ve.signAndGossipSettlement(cert) {
+			continue
+		}
+		if err := ve.store.MarkLockVerified(orderID); err != nil {
+			slog.Error("persist lock decision", "error", err)
+			continue
+		}
+		if err := ve.store.MarkFillVerified(orderID); err != nil {
+			slog.Error("persist fill decision", "error", err)
+			continue
+		}
 
 		ve.mu.Lock()
 		delete(ve.pendingLockIDs, orderID)
 		delete(ve.pendingFillIDs, orderID)
 		ve.mu.Unlock()
 
-		// Immediately sign and gossip — no HotStuff leader/proposal/vote cycle.
+		// Immediately sign and gossip 鈥?no HotStuff leader/proposal/vote cycle.
 		// Settlement proofs use the same gossip+threshold pattern as solver assignment.
-		ve.signAndGossipSettlement(cert.OrderID, cert.Solver, cert.FillTxHash, cert.Endpoint)
 	}
 }
 
-// verifyMatch checks that lock and fill amounts match, and that recipient + target chain are consistent.
+// verifyMatch checks that lock and fill amounts match, and that recipient + destination chain are consistent.
 func (ve *ValidatorEngine) verifyMatch(lock *StoredLock, fill *StoredFill) bool {
-	if lock.Amount != fill.Amount {
-		slog.Warn("validator: amount mismatch", "lockAmt", lock.Amount, "fillAmt", fill.Amount)
+	if lock.OrderID != fill.OrderID || lock.Amount != fill.Amount || fill.SourceChainID != ve.cfg.SourceChain.ChainID {
 		return false
 	}
-	// Recipient check
-	if lock.Recipient != "" && fill.Recipient != "" {
-		lockRecipient := strings.ToLower(lock.Recipient)
-		fillRecipient := strings.ToLower(fill.Recipient)
-		if len(fillRecipient) >= 42 {
-			fillSuffix := fillRecipient[len(fillRecipient)-40:]
-			lockSuffix := lockRecipient[len(lockRecipient)-40:]
-			if fillSuffix != lockSuffix {
-				slog.Warn("validator: recipient mismatch",
-					"lockRecipient", lockRecipient[:20]+"...",
-					"fillRecipient", fillRecipient[:20]+"...")
-				return false
-			}
-		}
-	}
-	// Cross-chain: lock.TargetChain = destination, fill.SourceChainID = origin. They differ by design.
-	// Verify only that the fill's source chain matches our configured source chain.
-	if fill.SourceChainID != 0 && fill.SourceChainID != ve.cfg.SourceChain.ChainID {
-		slog.Warn("validator: fill source chain mismatch",
-			"fillSourceChain", fill.SourceChainID,
-			"expectedSrcChain", ve.cfg.SourceChain.ChainID)
+	if common.HexToHash(lock.Recipient) != common.BytesToHash(common.HexToAddress(fill.Recipient).Bytes()) {
 		return false
 	}
-	return true
+	ref, err := ve.store.eventRef(lock.OrderID, "fill")
+	if err != nil {
+		return false
+	}
+	if ref.ChainID != lock.DestinationChain || !strings.EqualFold(ref.Contract, ve.cfg.Contracts.FillVaults[ref.ChainID]) {
+		return false
+	}
+	order, err := ve.store.GetOrder(lock.OrderID)
+	if err != nil || order == nil {
+		return false
+	}
+	token, err := ve.cfg.destinationToken(lock.DestinationChain, order.Token)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(token, fill.Token)
 }
 
 // ========== Settlement Proof: Gossip + Threshold Signatures ==========
@@ -478,33 +494,91 @@ func (ve *ValidatorEngine) verifyMatch(lock *StoredLock, fill *StoredFill) bool 
 // each lock+fill match, sign the settlement message, and gossip signatures.
 // When threshold signatures are collected, the proof is pushed to the solver.
 
-// signAndGossipSettlement signs the settlement message for a matched lock-fill pair
+// signAndGossipSettlement signs the settlement digest for a matched lock-fill pair
 // and gossips the signature to all peer validators.
-func (ve *ValidatorEngine) signAndGossipSettlement(orderID, solver, fillTxHash, endpoint string) {
-	sigHex, err := SignSettlementMessageHex(ve.privateKey, orderID, solver, fillTxHash)
+//
+// 2026-10-25: 只有治理白名单内的验证者才签名。未获批准节点仍可跑 SolverEngine
+// （无许可接单垫付），但它的签名在链上不计入门限，因此没必要广播 ——
+// 否则证书里混入无效签名会让"看起来 M 个"实际不足 M。
+//
+// 2026-10-27 (P0-2): 受益方**不签自己的单**。链上已有弃权约束（ThresholdSigVerifier
+// 跳过 solver 的签名），链下也必须一致：否则一个 N=5/M=3 的集合，赢家自己也签，
+// 证书里"看起来 3 个"，链上只算 2 个，结算白白失败一次。这里直接跳过，
+// trySubmitSettlementProofs 里还会再过滤一遍。
+func (ve *ValidatorEngine) signAndGossipSettlement(cert SettlementCert) bool {
+	if err := ve.checkSettlementFinality(cert.OrderID); err != nil {
+		return false
+	}
+	if ve.cfg.Committee != nil {
+		return ve.signV2Settlement(cert)
+	}
+	if !ve.isSelfValidator() {
+		slog.Debug("validator: skip signing, not a governance-approved validator",
+			"orderId", shortID(cert.OrderID), "self", ve.fromAddr.Hex()[:10])
+		return false
+	}
+	if strings.EqualFold(cert.Solver, ve.fromAddr.Hex()) {
+		slog.Debug("validator: abstain from signing own settlement certificate",
+			"orderId", shortID(cert.OrderID), "self", ve.fromAddr.Hex()[:10])
+		return false
+	}
+
+	// 2026-10-27 (P0-1): 签名覆盖的是**观测到的 fill 金额**（fill.Amount），而不是
+	// 源链订单金额。两者在 verifyMatch 通过时相等，但语义不同：
+	//   · 签 fill.Amount ⇒ 证书声明"我看到有人垫付了这么多"，
+	//     OrderBook 用 order.amount 重算摘要，于是"粉尘填充"（1 wei）即使拿到门限
+	//     签名也会在链上验签失败 —— 金额一致性从链下规则升级为密码学约束。
+	//   · 签 order.amount ⇒ 证书只声明"订单条款如此"，金额一致性仍全靠链下。
+	amount, ok := new(big.Int).SetString(cert.FillAmount, 10)
+	if !ok {
+		slog.Error("validator: bad fill amount in settlement cert",
+			"orderId", shortID(cert.OrderID), "amount", cert.FillAmount)
+		return false
+	}
+	terms := SettlementTerms{
+		OrderID:            cert.OrderID,
+		Solver:             cert.Solver,
+		FillTxHash:         cert.FillTxHash,
+		Amount:             amount,
+		Recipient:          cert.Recipient,
+		DestinationChainID: cert.DestinationChain,
+	}
+
+	digest, err := ve.cfg.SettlementDigest(terms)
 	if err != nil {
-		slog.Error("validator: sign settlement", "orderId", shortID(orderID), "error", err)
-		return
+		return false
+	}
+	if err := ve.store.ReserveDecision(ve.cfg.Contracts.Verifier+":legacy:final:"+cert.OrderID, digest.Hex()); err != nil {
+		slog.Error("settlement signing journal", "error", err)
+		return false
+	}
+	sigHex, err := ve.cfg.SignSettlementHex(ve.privateKey, terms)
+	if err != nil {
+		slog.Error("validator: sign settlement", "orderId", shortID(cert.OrderID), "error", err)
+		return false
 	}
 
 	// Store locally (counts toward threshold)
-	count := ve.StoreSettlementSig(orderID, solver, fillTxHash, endpoint,
+	count := ve.StoreSettlementSig(cert.OrderID, cert.Solver, cert.FillTxHash, cert.Endpoint,
 		strings.ToLower(ve.fromAddr.Hex()), sigHex)
 
-	slog.Info("[OVERHEAD] sign_complete", "orderId", shortID(orderID), "ts", time.Now().UnixMicro())
-		slog.Info("validator: settlement signed",
-		"orderId", shortID(orderID),
+	slog.Info("[OVERHEAD] sign_complete", "orderId", shortID(cert.OrderID), "ts", time.Now().UnixMicro())
+	slog.Info("validator: settlement signed",
+		"orderId", shortID(cert.OrderID),
 		"sigs", count, "need", ve.cfg.Threshold,
 	)
 
 	// Gossip to peers
 	msg := SettlementSigMessage{
-		OrderID:    orderID,
-		Solver:     solver,
-		FillTxHash: fillTxHash,
-		Endpoint:   endpoint,
-		Signer:     ve.fromAddr.Hex(),
-		Signature:  sigHex,
+		OrderID:          cert.OrderID,
+		Solver:           cert.Solver,
+		FillTxHash:       cert.FillTxHash,
+		Amount:           cert.FillAmount,
+		Recipient:        cert.Recipient,
+		DestinationChain: cert.DestinationChain,
+		Endpoint:         cert.Endpoint,
+		Signer:           ve.fromAddr.Hex(),
+		Signature:        sigHex,
 	}
 	body, _ := json.Marshal(msg)
 	for _, peer := range ve.cfg.Peers {
@@ -513,6 +587,41 @@ func (ve *ValidatorEngine) signAndGossipSettlement(orderID, solver, fillTxHash, 
 				"application/json", bytes.NewReader(body))
 		}(peer)
 	}
+	return true
+}
+
+// isSelfValidator reports whether this node currently holds a governance-approved
+// validator seat. Unapproved nodes still run a SolverEngine (solver participation
+// is permissionless) but must not contribute settlement signatures.
+func (ve *ValidatorEngine) isSelfValidator() bool {
+	ok, err := ve.solverRegistry.IsValidator(ve.fromAddr)
+	if err != nil {
+		slog.Warn("validator: cannot query validator membership; treating self as non-validator",
+			"error", err, "self", ve.fromAddr.Hex()[:10])
+		return false
+	}
+	return ok
+}
+
+// filterValidatorSigs keeps only signatures whose signer is in the governance
+// approved validator set. On-chain verification counts nothing else, so an
+// unfiltered proof can contain M signatures yet still fall short of the threshold.
+func (ve *ValidatorEngine) filterValidatorSigs(sigs map[string]string) (map[string]string, error) {
+	validators, err := ve.solverRegistry.GetValidators()
+	if err != nil {
+		return nil, err
+	}
+	approved := make(map[string]bool, len(validators))
+	for _, a := range validators {
+		approved[strings.ToLower(a.Hex())] = true
+	}
+	out := make(map[string]string, len(sigs))
+	for signer, sig := range sigs {
+		if approved[strings.ToLower(signer)] {
+			out[signer] = sig
+		}
+	}
+	return out, nil
 }
 
 // StoreSettlementSig stores a received settlement signature and returns the new count.
@@ -534,7 +643,8 @@ func (ve *ValidatorEngine) StoreSettlementSig(orderID, solver, fillTxHash, endpo
 // collected and submits the proof to the solver (local callback or HTTP push).
 func (ve *ValidatorEngine) settlementSubmitLoop() {
 	defer ve.wg.Done()
-	ticker := time.NewTicker(2 * time.Second)
+	// 100 ms（原 2 s）：签名收集在内存里完成，提交证明不应被轮询粒度拖住
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
@@ -547,26 +657,49 @@ func (ve *ValidatorEngine) settlementSubmitLoop() {
 }
 
 func (ve *ValidatorEngine) trySubmitSettlementProofs() {
+	if ve.committee != nil {
+		return
+	}
 	ve.settlementMu.Lock()
 	var ready []struct {
 		orderID, solver, fillTxHash, endpoint string
-		sigs                                 map[string]string
+		sigs                                  map[string]string
 	}
 	for orderID, state := range ve.settlementSigs {
-		if uint64(len(state.sigs)) >= ve.cfg.Threshold {
+		// 2026-10-24 (A): 只要签名集合比上次推送时**有增长**就再推一次，而不是攒够
+		// threshold 就一次性推完并删除状态。原因：高门限路径（未指派 fallback、
+		// 高价值订单的分层门限）需要 M+1 个签名，而旧实现只推 M 个，
+		// 于是那些路径永远无法满足 —— 实测 S-3 因此形同虚设。
+		if uint64(len(state.sigs)) >= ve.cfg.Threshold && len(state.sigs) > state.lastPushed {
+			state.lastPushed = len(state.sigs)
 			ready = append(ready, struct {
 				orderID, solver, fillTxHash, endpoint string
-				sigs                                 map[string]string
+				sigs                                  map[string]string
 			}{orderID, state.solver, state.fillTxHash, state.endpoint, state.sigs})
 		}
 	}
-	for _, item := range ready {
-		delete(ve.settlementSigs, item.orderID)
-	}
+	// 注意：这里不再 delete，避免后续到达的签名被丢弃；订单进入终态后由新状态覆盖。
 	ve.settlementMu.Unlock()
 
 	for _, item := range ready {
-		proofHex, err := BuildSettlementProofHex(item.sigs)
+		// 2026-10-25: 只把治理白名单验证者的签名拼进证书。证书里的无效签名在链上
+		// 会被跳过，会让"看起来够 M 个"实际不足 M，导致 verifyOrder 白跑一次。
+		filtered, ferr := ve.filterValidatorSigs(item.sigs)
+		if ferr != nil {
+			slog.Warn("validator: cannot read validator set, skip proof build",
+				"orderId", shortID(item.orderID), "error", ferr)
+			continue
+		}
+		// 2026-10-27 (P0-2): 弃权约束的链下镜像 —— 受益方签名在链上不计入门限，
+		// 这里也不计入"够不够 M 个"的判定，否则证书永远差一票。
+		delete(filtered, strings.ToLower(item.solver))
+		if uint64(len(filtered)) < ve.cfg.Threshold {
+			slog.Debug("validator: not enough approved-validator signatures yet",
+				"orderId", shortID(item.orderID), "approved", len(filtered), "need", ve.cfg.Threshold)
+			continue
+		}
+
+		proofHex, err := BuildSettlementProofHex(filtered)
 		if err != nil {
 			slog.Warn("validator: build settlement proof", "orderId", shortID(item.orderID), "error", err)
 			continue
@@ -574,8 +707,8 @@ func (ve *ValidatorEngine) trySubmitSettlementProofs() {
 
 		// Deliver proof to solver: local callback or HTTP push
 		if strings.EqualFold(item.solver, ve.fromAddr.Hex()) {
-			slog.Info("[OVERHEAD] threshold_reached", "orderId", shortID(item.orderID), "sigs", len(item.sigs), "ts", time.Now().UnixMicro())
-			slog.Info("validator: proof ready for own solver — local delivery",
+			slog.Info("[OVERHEAD] threshold_reached", "orderId", shortID(item.orderID), "sigs", len(filtered), "ts", time.Now().UnixMicro())
+			slog.Info("validator: proof ready for own solver 鈥?local delivery",
 				"orderId", shortID(item.orderID))
 			if ve.onSettlementProofReady != nil {
 				ve.onSettlementProofReady(item.orderID, proofHex)
@@ -605,18 +738,33 @@ func (ve *ValidatorEngine) pushSettlementProofToSolver(orderID, solver, endpoint
 	slog.Info("validator: settlement proof pushed to solver", "solver", solver[:10]+"...", "status", resp.Status)
 }
 
-// ========== Fast Path: Winner Confirmation ==========
+// ========== Fast Path: Winner Confirmation (DEPRECATED / NOT STARTED) ==========
+//
+// 全部函数自 2026-10-25 起不再从 Start() 启动，保留仅为历史对照与审计。
+//
+// 背景：这条路径依赖 OrderBook 的 ClaimFinalized 事件，而该事件在当前合约代中
+// 已不存在（合并结算改造后只剩 assignSolver）。因此
+//   · pollClaimFinalizedEvents() 取 ABI().Events["ClaimFinalized"] 得到零哈希，
+//     按零 topic 过滤永远返回空 —— 静默失效；
+//   · winnerConfirmed 因此永远为 false，refund 的"快速防线"实际不存在。
+// 修复方式：OrderBook.assignSolver 内部直接写 winnerConfirmed，本路径被取代。
+//
+// 不要把它接回 Start()：除非先在 OrderBook 里重新引入 ClaimFinalized 事件。
 
 func (ve *ValidatorEngine) listenSourceClaimFinalized() {
 	defer ve.wg.Done()
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+
+	heads, stop := headEvents(ve.ctx, ve.sourceClient, 2*time.Second)
+	defer stop()
 
 	for {
 		select {
 		case <-ve.ctx.Done():
 			return
-		case <-ticker.C:
+		case _, ok := <-heads:
+			if !ok {
+				return
+			}
 			ve.pollClaimFinalizedEvents()
 		}
 	}
@@ -657,15 +805,22 @@ func (ve *ValidatorEngine) pollClaimFinalizedEvents() {
 			continue
 		}
 
-		slog.Info("validator: ClaimFinalized observed — signing fast path",
+		slog.Info("validator: ClaimFinalized observed 鈥?signing fast path",
 			"orderId", shortID(ev.OrderID),
 			"winner", ev.Winner[:10]+"...",
 		)
 
-		// Sign winner confirmation
-		sigHex, err := SignSettlementMessageHex(
-			ve.privateKey, ev.OrderID, ev.Winner,
-			fmt.Sprintf("0x%064x", ve.cfg.SourceChain.ChainID),
+		// Sign winner confirmation — an Assignment structType statement (P0-2).
+		// 2026-10-27: this used to reuse the settlement preimage with chainId in the
+		// fillTxHash slot; it is now the dedicated EIP-712 Assignment digest, and the
+		// winner abstains from confirming itself.
+		if strings.EqualFold(ev.Winner, ve.fromAddr.Hex()) {
+			slog.Debug("validator: abstain from confirming own selection",
+				"orderId", shortID(ev.OrderID), "self", ve.fromAddr.Hex()[:10])
+			continue
+		}
+		sigHex, err := ve.cfg.SignAssignmentHex(
+			ve.privateKey, ev.OrderID, ev.Winner, ve.cfg.SourceChain.ChainID,
 		)
 		if err != nil {
 			slog.Error("validator: sign winner confirmation", "orderId", shortID(ev.OrderID), "error", err)
@@ -750,14 +905,16 @@ func (ve *ValidatorEngine) trySubmitConfirmWinner() {
 			continue
 		}
 
-		// Read winner from chain
-		orderInfo, err := ve.orderBookInfo.GetOrder(orderIDHash)
-		if err != nil {
+		// 2026-11-23 stateless: no on-chain election record exists, so this legacy
+		// fast path has nothing to read and is skipped in committee mode.
+		if ve.committee != nil {
 			continue
 		}
-		winner := orderInfo.Solver
-
-		ve.submitConfirmWinner(item.orderID, winner, proofHex)
+		stored, err := ve.store.GetOrder(item.orderID)
+		if err != nil || stored == nil || stored.Solver == "" {
+			continue
+		}
+		ve.submitConfirmWinner(item.orderID, common.HexToAddress(stored.Solver), proofHex)
 	}
 }
 
@@ -819,12 +976,12 @@ func (ve *ValidatorEngine) submitConfirmWinner(orderID string, winner common.Add
 // =============================================================================
 //
 // Flow:
-//  1. OrderLocked detected → claim window opened (NotifyLock)
+//  1. OrderLocked detected 鈫?claim window opened (NotifyLock)
 //  2. Each solver independently assesses risk
-//  3. Solver that passes assessment → signs OrderClaim → gossips to peers
+//  3. Solver that passes assessment 鈫?signs OrderClaim 鈫?gossips to peers
 //  4. Validators collect claims during the claim window
 //  5. When window closes (or enough claims), validators select the best solver
-//  6. Validators sign the selection → gossip → submit assignSolver on-chain
+//  6. Validators sign the selection 鈫?gossip 鈫?submit assignSolver on-chain
 //  7. Non-selected solvers participate as validators for settlement proofs
 //
 // Risk-averse solvers (high confirmation requirements) naturally claim later,
@@ -834,7 +991,8 @@ func (ve *ValidatorEngine) submitConfirmWinner(orderID string, winner common.Add
 // any order, then selects the winner from collected claims.
 func (ve *ValidatorEngine) claimCollectionLoop() {
 	defer ve.wg.Done()
-	ticker := time.NewTicker(1 * time.Second)
+	// 100 ms（原 1 s）：这是 T_exec 关键路径上的窗口到期检查
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
@@ -848,21 +1006,14 @@ func (ve *ValidatorEngine) claimCollectionLoop() {
 }
 
 func (ve *ValidatorEngine) processClosedClaimWindows() {
-	minWaitMs := ve.cfg.SolverSelection.ClaimWindowMs
-	if minWaitMs <= 0 {
-		minWaitMs = 3000 // default 3s minimum wait after first claim
-	}
-
-	now := time.Now().UnixMilli()
-
+	// 2026-10-24 (M2): 选主不再依赖 claim 集合 —— 候选来自链上注册表
+	// （交易域 + 可服务额度过滤、折让竞价、每单哈希轮转），全部是链上状态，
+	// 因此**窗口没有任何存在理由**：锁定事件一到，下一个 100 ms tick 就选主。
+	// 效果：T_coord 从 1.5~2.5 s 降到 ~0.1 s，且不再有"窗口长度"这个调参依赖。
 	ve.claimsMu.Lock()
 	var ready []string
-	for orderID, openedAt := range ve.claimWindowOpen {
-		claims := ve.pendingClaims[orderID]
-		// Only select when: at least 1 claim exists AND minimum wait elapsed
-		if len(claims) > 0 && now-openedAt >= minWaitMs {
-			ready = append(ready, orderID)
-		}
+	for orderID := range ve.claimWindowOpen {
+		ready = append(ready, orderID)
 	}
 	ve.claimsMu.Unlock()
 
@@ -873,126 +1024,174 @@ func (ve *ValidatorEngine) processClosedClaimWindows() {
 
 // selectWinnerFromClaims picks the best solver from those who submitted claims.
 // Only solvers who actively opted-in (passed their own risk assessment) are considered.
-// Selection order: fee discount DESC → stake DESC → reputation DESC → address ASC.
+// Selection order: fee discount DESC 鈫?stake DESC 鈫?reputation DESC 鈫?address ASC.
 func (ve *ValidatorEngine) selectWinnerFromClaims(orderID string) {
 	ve.claimsMu.Lock()
 	claims := ve.pendingClaims[orderID]
-	// Only delete entries AFTER confirming we have claims.
-	// If we delete and then find no claims, late-arriving claims from
-	// risk-averse solvers (who wait 64+ blocks) would be lost.
-	if claims == nil || len(claims) == 0 {
-		ve.claimsMu.Unlock()
-		return
-	}
 	delete(ve.pendingClaims, orderID)
 	delete(ve.claimWindowOpen, orderID)
+	delete(ve.claimLastAt, orderID)
 	ve.claimsMu.Unlock()
 
-	// Check chain state — already assigned?
-	orderIDHash := common.HexToHash(orderID)
-	oi, err := ve.orderBookInfo.GetOrder(orderIDHash)
-	if err != nil || oi.Solver != (common.Address{}) {
-		slog.Info("validator: order already assigned, skipping selection",
-			"orderId", shortID(orderID))
+	// 2026-11-23 stateless: the election input is the indexed lock, not getOrder().
+	lock, err := ve.store.GetLock(orderID)
+	if err != nil || lock == nil {
+		slog.Warn("validator: cannot read indexed lock for selection", "orderId", shortID(orderID), "error", err)
+		return
+	}
+	if existing, e := ve.store.GetOrder(orderID); e == nil && existing != nil && existing.Solver != "" {
+		slog.Info("validator: order already assigned, skipping selection", "orderId", shortID(orderID))
 		return
 	}
 
-	type claimCandidate struct {
-		addr        string
-		feeDiscount int64
-		endpoint    string
-	}
-	var candidates []claimCandidate
-	for _, claim := range claims {
-		candidates = append(candidates, claimCandidate{
-			addr: claim.Solver, feeDiscount: claim.FeeDiscount, endpoint: claim.Endpoint,
-		})
-	}
-
-	// Enrich with on-chain stake and reputation for sorting.
-	// Use GetAllActiveSolvers for a single bulk query, then map back to claimants.
-	allSolvers, allStakes, allReps, err := ve.solverRegistry.GetAllActiveSolvers()
-	if err != nil {
-		slog.Warn("validator: cannot get solver info", "orderId", shortID(orderID), "error", err)
+	// ===== 2026-10-24 (M1): 选主 = 链上「交易域 + 可服务额度」过滤 + 折让竞价 + 每单哈希轮转 =====
+	// 设计文档要求 solver 登记「可服务额度」与「交易域」，此前选主完全没有用上，
+	// 结果可能把订单判给一个不支持该链或额度已耗尽的 solver —— assignSolver 会因
+	// consumeCapacity 不足而 revert，订单随即卡死在 fill_timeout（实测现象）。
+	// 同时，静态排序（discount→stake→rep→addr）对同一批 solver 是常量，
+	// 会让**每个订单都命中同一个地址**，等于把全部流量压给一个 solver：
+	// 这正是流动性耗尽攻击的入口。这里改用 H(orderId‖addr‖stake) 作为平局键，
+	// 既保持确定性（全部输入来自链上状态），又实现每单轮转、负载分散。
+	//
+	// 一次 RPC 取回全部数据（逐个 solver 调用会产生 2N 次串行 RPC，实测拖慢约 1 s）。
+	lockAmount, e := parseBigDecimal("amount", lock.Amount)
+	if e != nil {
+		slog.Warn("validator: indexed lock has no usable amount", "orderId", shortID(orderID), "error", e)
 		return
 	}
-	stakeMap := make(map[string]*big.Int)
-	repMap := make(map[string]*big.Int)
-	for i, addr := range allSolvers {
-		stakeMap[strings.ToLower(addr.Hex())] = allStakes[i]
-		repMap[strings.ToLower(addr.Hex())] = allReps[i]
+	addrs, stakes, reps, discounts, caps, supp, rerr :=
+		ve.solverRegistry.GetAllActiveSolversForChain(new(big.Int).SetUint64(lock.DestinationChain))
+	if rerr != nil || len(addrs) == 0 {
+		slog.Warn("validator: cannot enumerate active solvers for selection",
+			"orderId", shortID(orderID), "error", rerr)
+		return
 	}
 
-	type enriched struct {
-		addr        string
-		feeDiscount int64
-		endpoint    string
-		stake       *big.Int
-		reputation  *big.Int
+	type cand struct {
+		addr     common.Address
+		endpoint string
+		discount int64
+		weight   *big.Int
 	}
-	var eligible []enriched
-	for _, c := range candidates {
-		addrLower := strings.ToLower(c.addr)
-		stake, ok := stakeMap[addrLower]
-		if !ok {
-			stake = big.NewInt(0)
+	oid := common.HexToHash(orderID)
+	var cands []cand
+	skipChain, skipCap, skipStake := 0, 0, 0
+	for i, a := range addrs {
+		// ① 交易域：必须声明支持目标链
+		if i < len(supp) && !supp[i] {
+			skipChain++
+			continue
 		}
-		rep, ok := repMap[addrLower]
-		if !ok {
-			rep = big.NewInt(0)
+		// ② 可服务额度：容量必须覆盖本单金额（抗流动性耗尽）
+		if i < len(caps) && caps[i] != nil && caps[i].Cmp(lockAmount) < 0 {
+			skipCap++
+			continue
 		}
-		// Apply config thresholds
+		// ③ 质押 / 信誉门槛
+		stake := big.NewInt(0)
+		if i < len(stakes) && stakes[i] != nil {
+			stake = stakes[i]
+		}
+		rep := big.NewInt(0)
+		if i < len(reps) && reps[i] != nil {
+			rep = reps[i]
+		}
 		if ve.cfg.SolverSelection.MinStakeForSelection > 0 &&
 			stake.Uint64() < ve.cfg.SolverSelection.MinStakeForSelection {
+			skipStake++
 			continue
 		}
 		if ve.cfg.SolverSelection.MinReputation > 0 &&
 			rep.Uint64() < ve.cfg.SolverSelection.MinReputation {
+			skipStake++
 			continue
 		}
-		eligible = append(eligible, enriched{c.addr, c.feeDiscount, c.endpoint, stake, rep})
+		disc := int64(0)
+		if i < len(discounts) && discounts[i] != nil {
+			disc = discounts[i].Int64()
+		}
+		raw := make([]byte, 0, 96)
+		raw = append(raw, oid.Bytes()...)
+		raw = append(raw, a.Bytes()...)
+		raw = append(raw, common.BigToHash(stake).Bytes()...)
+		cands = append(cands, cand{
+			addr: a, discount: disc,
+			weight: new(big.Int).SetBytes(crypto.Keccak256(raw)),
+		})
 	}
-
-	if len(eligible) == 0 {
-		slog.Warn("validator: no eligible claimants after filtering",
-			"orderId", shortID(orderID), "claimsReceived", len(candidates))
+	if len(cands) == 0 {
+		slog.Warn("validator: no eligible solver after capacity/domain filtering",
+			"orderId", shortID(orderID), "total", len(addrs),
+			"skipNoChain", skipChain, "skipNoCapacity", skipCap, "skipStakeRep", skipStake,
+			"amount", lock.Amount)
 		return
 	}
 
-	// Sort: fee discount DESC → stake DESC → reputation DESC → address ASC
-	sort.Slice(eligible, func(i, j int) bool {
-		ei, ej := eligible[i], eligible[j]
-		if ei.feeDiscount != ej.feeDiscount {
-			return ei.feeDiscount > ej.feeDiscount // higher discount = better for user
+	// 排序：折让 DESC（竞价）→ H(orderId‖addr‖stake) ASC（每单轮转）
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].discount != cands[j].discount {
+			return cands[i].discount > cands[j].discount
 		}
-		if cmp := ei.stake.Cmp(ej.stake); cmp != 0 {
-			return cmp > 0
+		if c := cands[i].weight.Cmp(cands[j].weight); c != 0 {
+			return c < 0
 		}
-		if cmp := ei.reputation.Cmp(ej.reputation); cmp != 0 {
-			return cmp > 0
-		}
-		return strings.ToLower(ei.addr) < strings.ToLower(ej.addr)
+		return cands[i].addr.Hex() < cands[j].addr.Hex()
 	})
+	winner := cands[0]
 
-	winner := eligible[0]
+	// endpoint：链上登记值为准（claim 仅作后备）
+	if ep, e := ve.solverRegistry.GetSolverEndpoint(winner.addr); e == nil && ep != "" {
+		winner.endpoint = ep
+	}
+	if winner.endpoint == "" && claims != nil {
+		for _, c := range claims {
+			if strings.EqualFold(c.Solver, winner.addr.Hex()) && c.Endpoint != "" {
+				winner.endpoint = c.Endpoint
+				break
+			}
+		}
+	}
 
-	slog.Info("validator: winner selected from claims",
+	slog.Info("validator: winner selected (capacity+domain filtered, per-order hash)",
 		"orderId", shortID(orderID),
-		"winner", winner.addr[:10]+"...",
-		"feeDiscount", winner.feeDiscount,
-		"totalClaimants", len(claims),
-		"eligibleCandidates", len(eligible),
-	)
+		"winner", winner.addr.Hex()[:10]+"...",
+		"discountBps", winner.discount,
+		"candidates", len(cands),
+		"claimants", len(claims),
+		"amount", lock.Amount)
 
-	// Sign and gossip the winner selection (reuses assignSolver gossip infrastructure)
-	ve.signAndGossipSelection(orderID, winner.addr, winner.endpoint)
+	ve.signAndGossipSelection(orderID, winner.addr.Hex(), winner.endpoint)
 }
 
 // signAndGossipSelection signs the selected winner and gossips to peers.
 // Reuses the same SolverAssignment gossip protocol as the old deterministic selection.
 func (ve *ValidatorEngine) signAndGossipSelection(orderID, solver, endpoint string) {
-	chainIDHex := fmt.Sprintf("0x%064x", ve.cfg.SourceChain.ChainID)
-	sigHex, err := SignSettlementMessageHex(ve.privateKey, orderID, solver, chainIDHex)
+	if ve.cfg.Committee != nil {
+		ve.signV2Assignment(orderID, solver, endpoint)
+		return
+	}
+	digest, err := ve.cfg.AssignmentDigest(orderID, solver, ve.cfg.SourceChain.ChainID)
+	if err != nil {
+		return
+	}
+	if err := ve.store.ReserveDecision(ve.cfg.Contracts.Verifier+":legacy:assignment:"+orderID, digest.Hex()); err != nil {
+		slog.Error("assignment signing journal", "error", err)
+		return
+	}
+	// 2026-10-25: 与结算签名一致，只有治理白名单验证者才签选主证书。
+	if !ve.isSelfValidator() {
+		slog.Debug("validator: skip selection signing, not a governance-approved validator",
+			"orderId", shortID(orderID), "self", ve.fromAddr.Hex()[:10])
+		return
+	}
+	// 2026-10-27 (P0-2): 被选中的 solver 不为自己的当选投票（链上同一弃权约束）。
+	if strings.EqualFold(solver, ve.fromAddr.Hex()) {
+		slog.Debug("validator: abstain from signing own selection",
+			"orderId", shortID(orderID), "self", ve.fromAddr.Hex()[:10])
+		return
+	}
+	// 选主语句是 EIP-712 的独立 structType（Assignment），与结算证书不可互换（P0-2）
+	sigHex, err := ve.cfg.SignAssignmentHex(ve.privateKey, orderID, solver, ve.cfg.SourceChain.ChainID)
 	if err != nil {
 		slog.Error("validator: sign selection", "orderId", shortID(orderID), "error", err)
 		return
@@ -1000,13 +1199,16 @@ func (ve *ValidatorEngine) signAndGossipSelection(orderID, solver, endpoint stri
 
 	ve.selectionMu.Lock()
 	if ve.selectionSigs[orderID] == nil {
-		ve.selectionSigs[orderID] = &assignmentState{
-			solver: solver, endpoint: endpoint,
-			sigs: make(map[string]string),
-		}
+		ve.selectionSigs[orderID] = make(map[string]*assignmentState)
 	}
-	ve.selectionSigs[orderID].sigs[strings.ToLower(ve.fromAddr.Hex())] = sigHex
-	count := len(ve.selectionSigs[orderID].sigs)
+	key := strings.ToLower(solver)
+	st := ve.selectionSigs[orderID][key]
+	if st == nil {
+		st = &assignmentState{solver: solver, endpoint: endpoint, sigs: make(map[string]string)}
+		ve.selectionSigs[orderID][key] = st
+	}
+	st.sigs[strings.ToLower(ve.fromAddr.Hex())] = sigHex
+	count := len(st.sigs)
 	ve.selectionMu.Unlock()
 
 	slog.Info("validator: selection signed",
@@ -1016,7 +1218,7 @@ func (ve *ValidatorEngine) signAndGossipSelection(orderID, solver, endpoint stri
 	assignment := SolverAssignment{
 		OrderID: orderID, Solver: solver, Endpoint: endpoint,
 		ChainID: ve.cfg.SourceChain.ChainID,
-		Signer: ve.fromAddr.Hex(), Signature: sigHex,
+		Signer:  ve.fromAddr.Hex(), Signature: sigHex,
 	}
 	body, _ := json.Marshal(assignment)
 	for _, peer := range ve.cfg.Peers {
@@ -1031,7 +1233,8 @@ func (ve *ValidatorEngine) signAndGossipSelection(orderID, solver, endpoint stri
 // signatures on the winner selection are collected.
 func (ve *ValidatorEngine) selectionSubmitLoop() {
 	defer ve.wg.Done()
-	ticker := time.NewTicker(2 * time.Second)
+	// 100 ms（原 2 s）：这是 T_exec 关键路径上"集齐门限签名 → 提交 assignSolver"的那一段
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
@@ -1045,28 +1248,37 @@ func (ve *ValidatorEngine) selectionSubmitLoop() {
 }
 
 func (ve *ValidatorEngine) trySubmitSelection() {
-	ve.selectionMu.Lock()
-	var ready []struct {
+	if ve.committee != nil {
+		return
+	}
+	type item struct {
 		orderID, solver, endpoint string
 		sigs                      map[string]string
 	}
-	for orderID, state := range ve.selectionSigs {
-		if uint64(len(state.sigs)) >= ve.cfg.Threshold {
-			ready = append(ready, struct {
-				orderID, solver, endpoint string
-				sigs                      map[string]string
-			}{orderID, state.solver, state.endpoint, state.sigs})
+	var ready []item
+
+	ve.selectionMu.Lock()
+	for orderID, bySolver := range ve.selectionSigs {
+		for key, st := range bySolver {
+			if uint64(len(st.sigs)) >= ve.cfg.Threshold {
+				ready = append(ready, item{orderID, st.solver, st.endpoint, st.sigs})
+				delete(bySolver, key)
+				break // 一个订单只需提交一个达到门限的赢家
+			}
 		}
-	}
-	for _, item := range ready {
-		delete(ve.selectionSigs, item.orderID)
+		if len(bySolver) == 0 {
+			delete(ve.selectionSigs, orderID)
+		}
 	}
 	ve.selectionMu.Unlock()
 
 	for _, item := range ready {
-		orderIDHash := common.HexToHash(item.orderID)
-		oi, err := ve.orderBookInfo.GetOrder(orderIDHash)
-		if err != nil || oi.Solver != (common.Address{}) {
+		if ve.committee != nil {
+			// Stateless V2 records no assignment on chain: the assignment certificate
+			// is delivered over the committee share channel instead (committeeLoop).
+			continue
+		}
+		if existing, e := ve.store.GetOrder(item.orderID); e == nil && existing != nil && existing.Solver != "" {
 			continue
 		}
 
@@ -1098,7 +1310,17 @@ func (ve *ValidatorEngine) submitAssignSolver(orderID, solver, endpoint, proofHe
 	}
 
 	packed, _ := ve.orderBookInfo.ABI().Pack("assignSolver", orderIDHash, solverAddr, endpoint, proofBytes)
-	tx := types.NewTransaction(nonce, ve.orderBookInfo.Address(), big.NewInt(0), 300_000, gasPrice, packed)
+	gasLimit := uint64(300_000)
+	if ve.committee != nil {
+		to := ve.orderBookInfo.Address()
+		estimated, e := ve.sourceClient.EstimateGas(ve.ctx, ethereum.CallMsg{From: ve.fromAddr, To: &to, Data: packed})
+		if e != nil {
+			slog.Warn("assignment estimate", "error", e)
+			return
+		}
+		gasLimit = estimated + estimated/5
+	}
+	tx := types.NewTransaction(nonce, ve.orderBookInfo.Address(), big.NewInt(0), gasLimit, gasPrice, packed)
 	signedTx, err := types.SignTx(tx, types.NewEIP155Signer(chainID), ve.privateKey)
 	if err != nil {
 		return
@@ -1115,9 +1337,26 @@ func (ve *ValidatorEngine) submitAssignSolver(orderID, solver, endpoint, proofHe
 		"tx", signedTx.Hash().Hex()[:20]+"...",
 	)
 
-	// Notify local solver engine if we're the selected solver
+	// Notify our own solver engine if we are the selected solver
 	if ve.onSolverAssigned != nil && strings.EqualFold(solver, ve.fromAddr.Hex()) {
 		ve.onSolverAssigned(orderID)
+	}
+
+	// 2026-10-24 (A): 若赢家不是本节点，直接把指派推给它的 endpoint。
+	// 否则赢家只能等链上 assignSolver 落块 + 自己的轮询，白多一个出块周期
+	// （真实部署里 solver 通常不是验证者，这条路径是常态而不是例外）。
+	if !strings.EqualFold(solver, ve.fromAddr.Hex()) && endpoint != "" {
+		body := []byte(fmt.Sprintf(`{"orderId":%q}`, orderID))
+		go func(ep string) {
+			url := fmt.Sprintf("%s/v1/assignment/assigned", ep)
+			resp, perr := p2pClient.Post(url, "application/json", bytes.NewReader(body))
+			if perr != nil {
+				slog.Debug("validator: assignment push failed", "orderId", shortID(orderID), "url", url, "error", perr)
+				return
+			}
+			resp.Body.Close()
+			slog.Debug("validator: assignment pushed to solver", "orderId", shortID(orderID), "status", resp.StatusCode)
+		}(endpoint)
 	}
 }
 
@@ -1134,6 +1373,8 @@ func (ve *ValidatorEngine) StoreOrderClaim(orderID string, claim *OrderClaim) in
 		ve.pendingClaims[orderID] = make(map[string]*OrderClaim)
 	}
 	ve.pendingClaims[orderID][strings.ToLower(claim.Solver)] = claim
+	// 记录到达时刻：窗口改为"claim 静默 quietMs 后关闭"
+	ve.claimLastAt[orderID] = time.Now().UnixMilli()
 	return len(ve.pendingClaims[orderID])
 }
 
@@ -1141,18 +1382,23 @@ func (ve *ValidatorEngine) StoreOrderClaim(orderID string, claim *OrderClaim) in
 func (ve *ValidatorEngine) StoreAssignmentSig(orderID, signer, sigHex, solver, endpoint string) int {
 	ve.selectionMu.Lock()
 	defer ve.selectionMu.Unlock()
+	// 2026-10-14 bugfix: 按**赢家**分别计票。
+	// 旧实现每个 orderId 只保留一个 assignmentState.solver，却把任何签名者的签名都塞进去：
+	// 若该签名者签的是另一个赢家，签名内容与提交时的 solver 不匹配，链上门限校验必然失败，
+	// assignSolver 因而永不落链（实测 3/5 订单卡在 "verifyOrder not ready"，证书本身却是齐的）。
 	if ve.selectionSigs[orderID] == nil {
-		ve.selectionSigs[orderID] = &assignmentState{
-			solver: solver, endpoint: endpoint,
-			sigs: make(map[string]string),
-		}
+		ve.selectionSigs[orderID] = make(map[string]*assignmentState)
 	}
-	ve.selectionSigs[orderID].sigs[strings.ToLower(signer)] = sigHex
-	return len(ve.selectionSigs[orderID].sigs)
+	key := strings.ToLower(solver)
+	st := ve.selectionSigs[orderID][key]
+	if st == nil {
+		st = &assignmentState{solver: solver, endpoint: endpoint, sigs: make(map[string]string)}
+		ve.selectionSigs[orderID][key] = st
+	}
+	st.sigs[strings.ToLower(signer)] = sigHex
+	return len(st.sigs)
 }
 
 // =============================================================================
 // Reputation: consensus participation scoring
 // =============================================================================
-
-

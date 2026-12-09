@@ -19,18 +19,18 @@ func TestStoreOrderLifecycle(t *testing.T) {
 
 	// 1. Insert order
 	order := &StoredOrder{
-		OrderID:      "0xabc1230000000000000000000000000000000000000000000000000000000000",
-		User:         "0xuser",
-		Token:        "0x0000000000000000000000000000000000000000",
-		Amount:       "1000000000000000000",
-		Fee:          "5000000000000000",
-		TargetChain:  31338,
-		Recipient:    "0xrecipient0000000000000000000000000000000000000000000000000000",
-		Status:       StatusPending,
-		SourceTxHash: "0xtx123",
-		SourceBlock:  100,
-		CreatedAt:    1700000000,
-		Timeout:      1700003600,
+		OrderID:          "0xabc1230000000000000000000000000000000000000000000000000000000000",
+		User:             "0xuser",
+		Token:            "0x0000000000000000000000000000000000000000",
+		Amount:           "1000000000000000000",
+		Fee:              "5000000000000000",
+		DestinationChain: 31338,
+		Recipient:        "0xrecipient0000000000000000000000000000000000000000000000000000",
+		Status:           StatusPending,
+		SourceTxHash:     "0xtx123",
+		SourceBlock:      100,
+		CreatedAt:        1700000000,
+		Timeout:          1700003600,
 	}
 	if err := store.UpsertOrder(order); err != nil {
 		t.Fatalf("UpsertOrder: %v", err)
@@ -93,14 +93,14 @@ func TestStoreLockFillMatching(t *testing.T) {
 
 	// Insert lock
 	lock := &StoredLock{
-		OrderID:      orderID,
-		User:         "0xuser",
-		Amount:       "1000000000000000000",
-		TargetChain:  31338,
-		Recipient:    "0xrecipient0000000000000000000000000000000000000000000000000000",
-		SourceTxHash: "0xlocktx",
-		SourceBlock:  200,
-		CreatedAt:    1700000100,
+		OrderID:          orderID,
+		User:             "0xuser",
+		Amount:           "1000000000000000000",
+		DestinationChain: 31338,
+		Recipient:        "0xrecipient0000000000000000000000000000000000000000000000000000",
+		SourceTxHash:     "0xlocktx",
+		SourceBlock:      200,
+		CreatedAt:        1700000100,
 	}
 	store.UpsertLock(lock)
 
@@ -126,8 +126,8 @@ func TestStoreLockFillMatching(t *testing.T) {
 	if gotLock.Amount != gotFill.Amount {
 		t.Errorf("amount mismatch: lock=%s fill=%s", gotLock.Amount, gotFill.Amount)
 	}
-	if gotLock.TargetChain != gotFill.SourceChainID {
-		t.Errorf("chain mismatch: lock=%d fill=%d", gotLock.TargetChain, gotFill.SourceChainID)
+	if gotLock.DestinationChain != gotFill.SourceChainID {
+		t.Errorf("chain mismatch: lock=%d fill=%d", gotLock.DestinationChain, gotFill.SourceChainID)
 	}
 
 	// Mark verified

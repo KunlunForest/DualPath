@@ -504,16 +504,14 @@ type knownOp struct {
 }
 
 var knownOps = map[string]knownOp{
-	"addValidator":            {"ThresholdSigVerifier", "addValidator(address)"},
-	"removeValidator":         {"ThresholdSigVerifier", "removeValidator(address)"},
-	"updateThreshold":         {"ThresholdSigVerifier", "updateThreshold(uint256)"},
+	"setRoute":                {"AccountableVerifier", "setRoute(uint256,address,address,address)"},
+	"createEpoch":             {"CommitteeRegistry", "createEpoch(address[],uint16,uint16,bytes32)"},
 	"slash":                   {"SolverRegistry", "slash(address,uint256,uint256)"},
 	"updateConfig":            {"SolverRegistry", "updateConfig(uint256,uint256,uint256)"},
 	"setOrderBook":            {"SolverRegistry", "setOrderBook(address)"},
 	"updateFeeParams":         {"OrderBook", "updateFeeParams(uint256,uint256,uint256,uint256)"},
 	"setChainRiskParams":      {"OrderBook", "setChainRiskParams(uint256,uint8,uint256)"},
 	"setChainRiskParamsBatch": {"OrderBook", "setChainRiskParamsBatch(uint256[],uint8[],uint256[])"},
-	"updateSettlementVerifier":{"OrderBook", "updateSettlementVerifier(address)"},
 	"transferGovernance":      {"*", "transferGovernance(address)"},
 }
 
@@ -711,16 +709,14 @@ Governance CLI (Go) —— MultiSigGovernor 治理工具
   migrate                         移交治理权到 MultiSig
 
 已知操作:
-  updateGroupPublicKey slash updateConfig setOrderBook
-  updateFeeParams setChainRiskParams
-  updateSettlementVerifier
+  createEpoch setRoute slash updateConfig setOrderBook
+  updateFeeParams setChainRiskParams setChainRiskParamsBatch
   transferGovernance
 
 示例:
   PRIVATE_KEY=0x... governance_cli status
   PRIVATE_KEY=0x... governance_cli propose OrderBook updateFeeParams 10 5 1000000000000000 500000000000000
   PRIVATE_KEY=0x... governance_cli propose OrderBook setChainRiskParams 137 3 300
-  PRIVATE_KEY=0x... governance_cli propose BLSThresholdVerifier updateGroupPublicKey 0x<256_bytes_hex>
   PRIVATE_KEY=0x... governance_cli sign 0
   PRIVATE_KEY=0x... governance_cli execute 0
   PRIVATE_KEY=0x... governance_cli migrate

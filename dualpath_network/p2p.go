@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"strings"
 	"time"
@@ -27,8 +28,16 @@ func (sv *DualPathNode) startAPI() {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/v1/fastpath/signature", sv.handleFastPathSignature)
+	mux.HandleFunc("/v2/batch/sign", sv.handleBatchSign)
+	mux.HandleFunc("/v2/certificate/share", sv.handleCommitteeShare)
+	mux.HandleFunc("/v2/certificate/proof", sv.handleCommitteeProof)
 	mux.HandleFunc("/v1/order/claim", sv.handleOrderClaim)
 	mux.HandleFunc("/v1/assignment/signature", sv.handleAssignmentSignature)
+	// 2026-10-24 (A): 验证者把"你被指派了"直接推给赢家 solver。
+	// 此前只有"本节点就是赢家"时才有 in-process 通知（validator_engine.go 的
+	// strings.EqualFold(solver, ve.fromAddr)），隐含要求"solver 必须同时是验证者"；
+	// 否则赢家只能靠链上轮询发现指派，白白多等一个出块周期。
+	mux.HandleFunc("/v1/assignment/assigned", sv.handleAssignedNotify)
 
 	mux.HandleFunc("/v1/settlement/signature", sv.handleSettlementSig)
 	mux.HandleFunc("/v1/settlement-proof", sv.handleSettlementProof)
@@ -55,8 +64,12 @@ func (sv *DualPathNode) handleFastPathSignature(w http.ResponseWriter, r *http.R
 		http.Error(w, "bad request", 400)
 		return
 	}
-	chainIDHex := fmt.Sprintf("0x%064x", wc.ChainID)
-	msgHash := ComputeSettlementMessageHash(wc.OrderID, wc.Winner, chainIDHex)
+	// 赢家确认属于"选主语句"，用独立 structType，不能与结算证书互换（P0-2）
+	msgHash, dErr := sv.cfg.AssignmentDigest(wc.OrderID, wc.Winner, wc.ChainID)
+	if dErr != nil {
+		http.Error(w, "cannot compute assignment digest: "+dErr.Error(), 400)
+		return
+	}
 	sig, err := hex.DecodeString(strings.TrimPrefix(wc.Signature, "0x"))
 	if err != nil || len(sig) != 65 {
 		http.Error(w, "invalid signature format", 400)
@@ -78,7 +91,32 @@ func (sv *DualPathNode) handleFastPathSignature(w http.ResponseWriter, r *http.R
 	w.Write([]byte(`{"status":"ok"}`))
 }
 
+// handleAssignedNotify receives a direct "you have been assigned order X" notification
+// from a validator, so the winning solver can start filling without waiting for the
+// on-chain assignment to be mined (2026-10-24, A).
+func (sv *DualPathNode) handleAssignedNotify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	var body struct {
+		OrderID string `json:"orderId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.OrderID == "" {
+		http.Error(w, "bad request", 400)
+		return
+	}
+	slog.Info("p2p: assignment notify received", "orderId", shortID(body.OrderID))
+	sv.solver.NotifyAssignedIfUnfilled(body.OrderID)
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "accepted"})
+}
+
 func (sv *DualPathNode) handleAssignmentSignature(w http.ResponseWriter, r *http.Request) {
+	if sv.cfg.Committee != nil {
+		http.Error(w, "legacy signatures disabled in V2", 400)
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", 405)
 		return
@@ -88,8 +126,12 @@ func (sv *DualPathNode) handleAssignmentSignature(w http.ResponseWriter, r *http
 		http.Error(w, "bad request", 400)
 		return
 	}
-	chainIDHex := fmt.Sprintf("0x%064x", assignment.ChainID)
-	msgHash := ComputeSettlementMessageHash(assignment.OrderID, assignment.Solver, chainIDHex)
+	// 选主/赢家确认使用独立 structType，与结算证书不可互换（P0-2）
+	msgHash, dErr := sv.cfg.AssignmentDigest(assignment.OrderID, assignment.Solver, assignment.ChainID)
+	if dErr != nil {
+		http.Error(w, "cannot compute assignment digest: "+dErr.Error(), 400)
+		return
+	}
 	sig, err := hex.DecodeString(strings.TrimPrefix(assignment.Signature, "0x"))
 	if err != nil || len(sig) != 65 {
 		http.Error(w, "invalid signature format", 400)
@@ -116,6 +158,10 @@ func (sv *DualPathNode) handleAssignmentSignature(w http.ResponseWriter, r *http
 // =============================================================================
 
 func (sv *DualPathNode) handleSettlementSig(w http.ResponseWriter, r *http.Request) {
+	if sv.cfg.Committee != nil {
+		http.Error(w, "legacy signatures disabled in V2", 400)
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", 405)
 		return
@@ -125,8 +171,26 @@ func (sv *DualPathNode) handleSettlementSig(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "bad request", 400)
 		return
 	}
-	// Verify signature
-	msgHash := ComputeSettlementMessageHash(msg.OrderID, msg.Solver, msg.FillTxHash)
+	// Verify signature over the full EIP-712 settlement term set (P0-1).
+	// A message that omits amount/recipient/destinationChain cannot reproduce the
+	// digest and is rejected here rather than silently producing a useless cert.
+	amount, ok := new(big.Int).SetString(msg.Amount, 10)
+	if !ok {
+		http.Error(w, "invalid settlement amount", 400)
+		return
+	}
+	msgHash, dErr := sv.cfg.SettlementDigest(SettlementTerms{
+		OrderID:            msg.OrderID,
+		Solver:             msg.Solver,
+		FillTxHash:         msg.FillTxHash,
+		Amount:             amount,
+		Recipient:          msg.Recipient,
+		DestinationChainID: msg.DestinationChain,
+	})
+	if dErr != nil {
+		http.Error(w, "cannot compute settlement digest: "+dErr.Error(), 400)
+		return
+	}
 	sig, err := hex.DecodeString(strings.TrimPrefix(msg.Signature, "0x"))
 	if err != nil || len(sig) != 65 {
 		http.Error(w, "invalid signature format", 400)
@@ -232,9 +296,14 @@ func (sv *DualPathNode) handleOrderClaim(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Verify signature: ECDSA over (orderId, solver, feeDiscount)
-	discountHex := fmt.Sprintf("0x%016x", claim.FeeDiscount)
-	msgHash := ComputeSettlementMessageHash(claim.OrderID, claim.Solver, discountHex)
+	// Verify signature over the Claim structType.
+	// 2026-10-27 (P0-1): claims used to reuse the settlement preimage with
+	// discountBps smuggled into the fillTxHash slot; Claim is now its own type.
+	msgHash, dErr := sv.cfg.ClaimDigest(claim.OrderID, claim.Solver, uint64(claim.FeeDiscount))
+	if dErr != nil {
+		http.Error(w, "cannot compute claim digest: "+dErr.Error(), 400)
+		return
+	}
 	sig, err := hex.DecodeString(strings.TrimPrefix(claim.Signature, "0x"))
 	if err != nil || len(sig) != 65 {
 		http.Error(w, "invalid signature format", 400)
@@ -284,4 +353,3 @@ func (sv *DualPathNode) broadcastClaim(orderID, solver, sigHex string) {
 		}(peer)
 	}
 }
-

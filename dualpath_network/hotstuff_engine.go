@@ -59,9 +59,9 @@ type HotStuffEngine struct {
 	currentProposal *Proposal
 
 	// QC chain
-	highestQC  *QuorumCertificate // highest QC we've seen
-	prepareQC  *QuorumCertificate // QC for the Prepare phase (locks us to this)
-	lockedQC   *QuorumCertificate // QC that we are locked on (safety guarantee)
+	highestQC *QuorumCertificate // highest QC we've seen
+	prepareQC *QuorumCertificate // QC for the Prepare phase (locks us to this)
+	lockedQC  *QuorumCertificate // QC that we are locked on (safety guarantee)
 
 	// Vote storage per proposal
 	prepareVotes   map[string]*Vote // validator addr → Vote (Prepare phase)
@@ -69,8 +69,8 @@ type HotStuffEngine struct {
 	commitVotes    map[string]*Vote // validator addr → Vote (Commit phase)
 
 	// View change tracking
-	viewTimer        *time.Timer
-	viewFailures     int // consecutive view failures for exponential backoff
+	viewTimer    *time.Timer
+	viewFailures int // consecutive view failures for exponential backoff
 
 	// Leader schedule
 	myScheduleIndex int
@@ -263,21 +263,21 @@ func (hs *HotStuffEngine) SubmitSyncQC(qc *QuorumCertificate) {
 	}
 }
 
-	// SyncToView forces the engine to jump to a target view, updating highest QC.
-	func (hs *HotStuffEngine) SyncToView(targetView uint64, qc *QuorumCertificate) {
-		hs.mu.Lock()
-		defer hs.mu.Unlock()
-		if qc != nil {
-			hs.highestQC = qc
-		}
-		if targetView > hs.currentView {
-			hs.currentView = targetView
-			hs.currentPhase = PhaseNewView
-			hs.currentProposal = nil
-			hs.clearAllVotes()
-			hs.resetViewTimer(0)
-		}
+// SyncToView forces the engine to jump to a target view, updating highest QC.
+func (hs *HotStuffEngine) SyncToView(targetView uint64, qc *QuorumCertificate) {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	if qc != nil {
+		hs.highestQC = qc
 	}
+	if targetView > hs.currentView {
+		hs.currentView = targetView
+		hs.currentPhase = PhaseNewView
+		hs.currentProposal = nil
+		hs.clearAllVotes()
+		hs.resetViewTimer(0)
+	}
+}
 
 // GetMetrics returns engine metrics for health checks.
 func (hs *HotStuffEngine) GetMetrics() map[string]interface{} {
@@ -528,15 +528,17 @@ func (hs *HotStuffEngine) verifyCertSigs(vote *Vote) bool {
 			return false
 		}
 
-		msgHash := ComputeSettlementMessageHash(orderID, entry.Solver, entry.FillTxHash)
-		recovered, err := RecoverSigner(msgHash, certSig)
-		if err != nil {
-			return false
-		}
-
-		if !strings.EqualFold(recovered.Hex(), vote.ValidatorAddr) {
-			return false
-		}
+		// 2026-10-27 (P0-1): the HotStuff settlement path is retired — main.go wires
+		// gossip + threshold signatures instead ("Settlement proofs use gossip +
+		// threshold signatures — no HotStuff dependency"), and NewHotStuffEngine has
+		// no call sites. The old preimage it used
+		// (keccak256(orderId || solver || fillTxHash)) no longer matches the verifier,
+		// so producing a per-cert signature here would yield a certificate that always
+		// reverts on chain. Refuse loudly rather than emit a silently invalid signature.
+		_ = orderID
+		_ = entry
+		_ = certSig
+		return false
 	}
 
 	return true
@@ -590,14 +592,18 @@ func (hs *HotStuffEngine) createVote(voteType VoteType, proposal *Proposal) (*Vo
 		// Solver does NOT sign its own settlement cert — the per-cert signature
 		// authorizes withdrawal, and self-certification is a conflict of interest.
 		// Only non-solver validators produce per-cert signatures.
+		//
+		// 2026-10-27 (P0-1): this path is retired (see verifyCertSigs). The
+		// certificate must be an EIP-712 Settlement digest over the order terms, and a
+		// HotStuff CertEntry does not carry amount/recipient/destinationChainId, so the
+		// preimage cannot be reconstructed here. Fail loudly instead of emitting a
+		// signature that will never verify.
 		if strings.EqualFold(hs.myAddr, cert.Solver) {
 			continue
 		}
-		certSig, err := SignSettlementMessageHex(hs.privateKey, cert.OrderID, cert.Solver, cert.FillTxHash)
-		if err != nil {
-			return nil, fmt.Errorf("sign cert %s: %w", cert.OrderID[:20], err)
-		}
-		certSigs[cert.OrderID] = certSig
+		return nil, fmt.Errorf(
+			"hotstuff: per-cert settlement signing is retired (order %s): use the gossip+threshold path in validator_engine",
+			cert.OrderID)
 	}
 
 	vote := &Vote{
@@ -856,12 +862,12 @@ func (hs *HotStuffEngine) broadcastVote(vote *Vote) {
 // broadcastNewView sends a new-view notification with our highest QC.
 func (hs *HotStuffEngine) broadcastNewView(view uint64, qc *QuorumCertificate) {
 	msg := &HotStuffMessage{
-		Type:      MsgNewView,
-		From:      uint64(hs.myScheduleIndex),
-		FromAddr:  hs.myAddr,
-		Timestamp: time.Now().UnixMilli(),
+		Type:       MsgNewView,
+		From:       uint64(hs.myScheduleIndex),
+		FromAddr:   hs.myAddr,
+		Timestamp:  time.Now().UnixMilli(),
 		NewViewNum: view,
-		SyncQC:    qc,
+		SyncQC:     qc,
 	}
 
 	select {

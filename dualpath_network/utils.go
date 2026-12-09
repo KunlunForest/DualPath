@@ -94,7 +94,7 @@ func AddressToBytes32(addr common.Address) string {
 func calculateBond(amountStr string) *big.Int {
 	amount := WeiToBig(amountStr)
 	bond := new(big.Int).Mul(amount, big.NewInt(500))
-	bond = bond.Div(bond, big.NewInt(10000)) // 5%
+	bond = bond.Div(bond, big.NewInt(10000))                      // 5%
 	minBond := new(big.Int).Mul(big.NewInt(10), big.NewInt(1e15)) // 0.01 ether
 	if bond.Cmp(minBond) < 0 {
 		return minBond

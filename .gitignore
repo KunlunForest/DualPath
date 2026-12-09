@@ -1,0 +1,50 @@
+# build artefacts and dependencies
+node_modules/
+**/node_modules/
+artifacts/
+**/artifacts/
+cache/
+**/cache/
+out/
+**/out/
+cache_forge/
+**/cache_forge/
+typechain-types/
+
+# compiled binaries
+dualpath_network/dualpath_network
+dualpath_network/DualPath_network
+dualpath_network/solver_validator
+governance/governance_cli
+
+# runtime state and logs
+*.log
+data/
+dualpath_network/data/
+dualpath_network/e2e/
+*.sqlite
+*.db
+
+# editor and OS noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# local backups and scratch
+*.bak
+*.bak-*
+*.orig
+*.rej
+*.swp
+__pycache__/
+*.pyc
+
+# papers and experiment material kept out of the code repository
+paper/
+Experiment/
+figure/
+Related_work/
+Prompt/
+backups/
+.revision_backups/

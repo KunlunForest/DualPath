@@ -8,11 +8,15 @@ import "math/big"
 
 // ChainConfig holds per-chain RPC and risk parameters.
 type ChainConfig struct {
-	ChainID       uint64 `json:"chainId"`
-	Name          string `json:"name"`
-	RpcURL        string `json:"rpcUrl"`
-	Confirmations uint64 `json:"confirmations"` // 极低风险所需确认数
-	MaxGasGwei    int64  `json:"maxGasGwei"`    // 超过此 gas 价格不接单
+	Finality        FinalityPolicy `json:"finality"`
+	DeploymentBlock uint64         `json:"deploymentBlock"`
+	// Explicit source-token -> destination-token mapping; amounts use equal base units.
+	TokenMappings map[string]string `json:"tokenMappings,omitempty"`
+	ChainID       uint64            `json:"chainId"`
+	Name          string            `json:"name"`
+	RpcURL        string            `json:"rpcUrl"`
+	Confirmations uint64            `json:"confirmations"` // 极低风险所需确认数
+	MaxGasGwei    int64             `json:"maxGasGwei"`    // 超过此 gas 价格不接单
 	// Finality 风险分档（单位：区块数）
 	HighRiskConf   uint64 `json:"highRiskConf"`
 	MediumRiskConf uint64 `json:"mediumRiskConf"`
@@ -32,10 +36,13 @@ type PeerNode struct {
 
 // DualPathNodeConfig is the unified config for a dualpath node.
 type DualPathNodeConfig struct {
-	NodeID       string `json:"nodeId"`
-	PrivateKey   string `json:"privateKey"` // 0x-prefixed ECDSA key
-	DBPath       string `json:"dbPath"`
-	APIPort      int    `json:"apiPort"`
+	SettlementBatch *SettlementBatchConfig `json:"settlementBatch,omitempty"`
+	PrivateKeyEnv   string                 `json:"privateKeyEnv,omitempty"`
+	Committee       *CommitteeConfig       `json:"committee,omitempty"`
+	NodeID          string                 `json:"nodeId"`
+	PrivateKey      string                 `json:"privateKey"` // 0x-prefixed ECDSA key
+	DBPath          string                 `json:"dbPath"`
+	APIPort         int                    `json:"apiPort"`
 
 	// Solver parameters
 	MinProfitWei string `json:"minProfitWei"`
@@ -43,15 +50,15 @@ type DualPathNodeConfig struct {
 	DiscountBps  int64  `json:"discountBps"` // 默认手续费折让基点 (e.g. 500 = 5%)
 
 	// Chain connections
-	SourceChain  ChainConfig   `json:"sourceChain"`
-	TargetChains []ChainConfig `json:"targetChains"`
+	SourceChain       ChainConfig   `json:"sourceChain"`
+	DestinationChains []ChainConfig `json:"destinationChains"`
 
 	// Contracts
 	Contracts struct {
 		OrderBook      string            `json:"orderBook"`
 		SolverRegistry string            `json:"solverRegistry"`
 		Verifier       string            `json:"verifier"`
-		FillVaults      map[uint64]string `json:"fillVaults"` // chainId -> address
+		FillVaults     map[uint64]string `json:"fillVaults"` // chainId -> address
 	} `json:"contracts"`
 
 	// Peer network
@@ -67,15 +74,15 @@ type DualPathNodeConfig struct {
 
 // HotStuffValidatorConfig holds HotStuff BFT parameters.
 type HotStuffValidatorConfig struct {
-	ValidatorCount     uint64   `json:"validatorCount"`
-	FaultTolerance     uint64   `json:"faultTolerance"`
-	QuorumSize         uint64   `json:"quorumSize"`
-	BaseViewTimeoutMs  int64    `json:"baseViewTimeoutMs"`
-	MaxViewTimeoutMs   int64    `json:"maxViewTimeoutMs"`
-	LeaderSchedule     []uint64 `json:"leaderSchedule"`
-	MyScheduleIndex    int      `json:"myScheduleIndex"`
-	ProposalIntervalMs int64    `json:"proposalIntervalMs"`
-	MaxCertsPerProposal int    `json:"maxCertsPerProposal"`
+	ValidatorCount      uint64   `json:"validatorCount"`
+	FaultTolerance      uint64   `json:"faultTolerance"`
+	QuorumSize          uint64   `json:"quorumSize"`
+	BaseViewTimeoutMs   int64    `json:"baseViewTimeoutMs"`
+	MaxViewTimeoutMs    int64    `json:"maxViewTimeoutMs"`
+	LeaderSchedule      []uint64 `json:"leaderSchedule"`
+	MyScheduleIndex     int      `json:"myScheduleIndex"`
+	ProposalIntervalMs  int64    `json:"proposalIntervalMs"`
+	MaxCertsPerProposal int      `json:"maxCertsPerProposal"`
 }
 
 // =============================================================================
@@ -83,17 +90,19 @@ type HotStuffValidatorConfig struct {
 // =============================================================================
 
 const (
-	StatusPending     = "PENDING"
-	StatusAssessing   = "ASSESSING"
-	StatusClaimed     = "CLAIMED"      // Solver 已通过风险评估，主动提出接单
-	StatusAssigned    = "ASSIGNED"     // 验证者网络从 claimants 中选出获胜者
-	StatusRejected    = "REJECTED"
-	StatusFilling     = "FILLING"
-	StatusFilled      = "FILLED"
-	StatusAwaitingSig = "AWAITING_SIG"
-	StatusSettling    = "SETTLING"
-	StatusSettled     = "SETTLED"
-	StatusFailed      = "FAILED"
+	StatusSourceOrphaned = "SOURCE_ORPHANED"
+	StatusSettleIncluded = "SETTLE_INCLUDED"
+	StatusPending        = "PENDING"
+	StatusAssessing      = "ASSESSING"
+	StatusClaimed        = "CLAIMED"  // Solver 已通过风险评估，主动提出接单
+	StatusAssigned       = "ASSIGNED" // 验证者网络从 claimants 中选出获胜者
+	StatusRejected       = "REJECTED"
+	StatusFilling        = "FILLING"
+	StatusFilled         = "FILLED"
+	StatusAwaitingSig    = "AWAITING_SIG"
+	StatusSettling       = "SETTLING"
+	StatusSettled        = "SETTLED"
+	StatusFailed         = "FAILED"
 )
 
 // =============================================================================
@@ -102,42 +111,51 @@ const (
 
 // StoredOrder tracks an order through its lifecycle (solver-side).
 type StoredOrder struct {
-	OrderID      string `json:"orderId"`
-	User         string `json:"user"`
-	Token        string `json:"token"`
-	Amount       string `json:"amount"`
-	Fee          string `json:"fee"`
-	TargetChain  uint64 `json:"targetChain"`
-	Recipient    string `json:"recipient"`
-	Solver       string `json:"solver"`
-	Status       string `json:"status"`
-	SourceTxHash string `json:"sourceTxHash"`
-	SourceBlock  uint64 `json:"sourceBlock"`
-	FillTxHash   string `json:"fillTxHash,omitempty"`
-	SettleTxHash string `json:"settleTxHash,omitempty"`
-	Signature    string `json:"signature,omitempty"`
-	CreatedAt    int64  `json:"createdAt"`
-	FilledAt     int64  `json:"filledAt,omitempty"`
-	SettledAt    int64  `json:"settledAt,omitempty"`
-	Timeout      int64  `json:"timeout"`
-	RetryCount   int    `json:"retryCount"`
-	Error        string `json:"error,omitempty"`
+	OrderID          string `json:"orderId"`
+	User             string `json:"user"`
+	Token            string `json:"token"`
+	Amount           string `json:"amount"`
+	Fee              string `json:"fee"`
+	DestinationChain uint64 `json:"destinationChain"`
+	Recipient        string `json:"recipient"`
+	Solver           string `json:"solver"`
+	Status           string `json:"status"`
+	SourceTxHash     string `json:"sourceTxHash"`
+	SourceBlock      uint64 `json:"sourceBlock"`
+	FillTxHash       string `json:"fillTxHash,omitempty"`
+	SettleTxHash     string `json:"settleTxHash,omitempty"`
+	Signature        string `json:"signature,omitempty"`
+	CreatedAt        int64  `json:"createdAt"`
+	FilledAt         int64  `json:"filledAt,omitempty"`
+	SettledAt        int64  `json:"settledAt,omitempty"`
+	Timeout          int64  `json:"timeout"`
+	Salt             string `json:"salt,omitempty"`
+	Epoch            uint64 `json:"epoch,omitempty"`
+	RetryCount       int    `json:"retryCount"`
+	Error            string `json:"error,omitempty"`
 }
 
 // StoredLock represents a source-chain lock event observed by the validator engine.
 type StoredLock struct {
-	OrderID      string `json:"orderId"`
-	User         string `json:"user"`
-	Amount       string `json:"amount"`
-	TargetChain  uint64 `json:"targetChain"`
-	Recipient    string `json:"recipient"`
-	SourceTxHash string `json:"sourceTxHash"`
-	SourceBlock  uint64 `json:"sourceBlock"`
-	Verified     bool   `json:"verified"`
-	CreatedAt    int64  `json:"createdAt"`
+	OrderID          string `json:"orderId"`
+	User             string `json:"user"`
+	Amount           string `json:"amount"`
+	DestinationChain uint64 `json:"destinationChain"`
+	Recipient        string `json:"recipient"`
+	SourceTxHash     string `json:"sourceTxHash"`
+	SourceBlock      uint64 `json:"sourceBlock"`
+	Verified         bool   `json:"verified"`
+	CreatedAt        int64  `json:"createdAt"`
+	// Terms taken from OrderLocked. They are the source of the settlement calldata,
+	// so an observer that missed them cannot produce a valid certificate.
+	Token    string `json:"token"`
+	Fee      string `json:"fee"`
+	Deadline int64  `json:"deadline"`
+	Salt     string `json:"salt"`
+	Epoch    uint64 `json:"epoch"`
 }
 
-// StoredFill represents a target-chain fill event observed by the validator engine.
+// StoredFill represents a destination-chain fill event observed by the validator engine.
 type StoredFill struct {
 	OrderID       string `json:"orderId"`
 	Solver        string `json:"solver"`
@@ -165,13 +183,25 @@ type StoredSignature struct {
 // =============================================================================
 
 // OrderLockedEvent is emitted by OrderBook when a user locks funds.
+//
+// 2026-11-23 stateless revision: this event is the ONLY record of the order terms.
+// OrderBook keeps no per-order slot while the order is Locked, so `token`,
+// `recipient`, `destinationChain`, `deadline`, `fee` and the committee `epoch`
+// travel here and are what settlement/refund calldata is rebuilt from.
 type OrderLockedEvent struct {
-	OrderID  string
-	User     string
-	Amount   *big.Int
-	BlockNum uint64
-	TxHash   string
-	LogIndex uint
+	OrderID          string
+	User             string
+	Amount           *big.Int
+	Token            string
+	Recipient        string
+	DestinationChain uint64
+	Deadline         uint64
+	Fee              *big.Int
+	Salt             *big.Int
+	Epoch            uint64
+	BlockNum         uint64
+	TxHash           string
+	LogIndex         uint
 }
 
 // OrderFilledEvent is emitted by FillVault when a solver fills an order.
@@ -225,7 +255,7 @@ type WinnerConfirmation struct {
 type Phase int
 
 const (
-	PhaseNewView   Phase = iota
+	PhaseNewView Phase = iota
 	PhasePrepare
 	PhasePreCommit
 	PhaseCommit
@@ -253,7 +283,7 @@ func (p Phase) String() string {
 type VoteType int
 
 const (
-	Prepare   VoteType = iota
+	Prepare VoteType = iota
 	PreCommit
 	Commit
 )
@@ -275,7 +305,7 @@ func (vt VoteType) String() string {
 type MsgType int
 
 const (
-	MsgProposal     MsgType = iota
+	MsgProposal MsgType = iota
 	MsgVote
 	MsgNewView
 	MsgSyncRequest
@@ -308,7 +338,11 @@ type SettlementCert struct {
 	FillAmount string `json:"fillAmount"`
 	User       string `json:"user"`
 	Recipient  string `json:"recipient"`
-	Endpoint   string `json:"endpoint"` // deprecated in merged architecture
+	// 2026-10-27 (P0-1): the settlement certificate is an EIP-712 struct that binds
+	// (orderId, solver, fillTxHash, amount, recipient, destinationChainId), so the
+	// signer needs the destination chain id alongside the other terms.
+	DestinationChain uint64 `json:"destinationChain"`
+	Endpoint         string `json:"endpoint"` // deprecated in merged architecture
 }
 
 // Proposal is a block proposed by the HotStuff leader.
@@ -416,7 +450,7 @@ func (c *HotStuffConfig) LeaderForView(view uint64) uint64 {
 // more confirmations), creating a time-based risk hierarchy.
 type SolverSelectionConfig struct {
 	Enabled              bool   `json:"enabled"`
-	ClaimWindowMs        int64  `json:"claimWindowMs"`        // 收集 claims 的时间窗口 (ms), 0 = 使用默认
+	ClaimWindowMs        int64  `json:"claimWindowMs"` // 收集 claims 的时间窗口 (ms), 0 = 使用默认
 	MinStakeForSelection uint64 `json:"minStakeForSelection"`
 	MinReputation        uint64 `json:"minReputation"`
 }
@@ -447,13 +481,21 @@ type SolverAssignment struct {
 
 // SettlementSigMessage is gossiped among validators for settlement proof generation.
 // Replaces the HotStuff BFT consensus layer — settlement certs don't need total ordering.
+//
+// 2026-10-27 (P0-1): the message now carries the full EIP-712 term set, because a
+// receiver must recompute the digest to recover the signer. Previously only
+// (orderId, solver, fillTxHash) was covered; a signature over those three alone no
+// longer verifies, and amount/recipient/destinationChain are what make it bind.
 type SettlementSigMessage struct {
-	OrderID    string `json:"orderId"`
-	Solver     string `json:"solver"`
-	FillTxHash string `json:"fillTxHash"`
-	Endpoint   string `json:"endpoint"`
-	Signer     string `json:"signer"`
-	Signature  string `json:"signature"`
+	OrderID          string `json:"orderId"`
+	Solver           string `json:"solver"`
+	FillTxHash       string `json:"fillTxHash"`
+	Amount           string `json:"amount"`
+	Recipient        string `json:"recipient"`
+	DestinationChain uint64 `json:"destinationChain"`
+	Endpoint         string `json:"endpoint"`
+	Signer           string `json:"signer"`
+	Signature        string `json:"signature"`
 }
 
 // settlementSigState tracks signature collection for a settlement proof.
@@ -462,6 +504,7 @@ type settlementSigState struct {
 	fillTxHash string
 	endpoint   string
 	sigs       map[string]string // signerAddr → sigHex
+	lastPushed int               // 已推送给 solver 的签名数（A：增长即重推）
 }
 
 // SolverAssignedEvent 验证者网络快速指派事件
