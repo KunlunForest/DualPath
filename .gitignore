@@ -47,3 +47,6 @@ Related_work/
 Prompt/
 backups/
 .revision_backups/
+
+# local assistant settings
+.claude/
