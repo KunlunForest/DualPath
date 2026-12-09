@@ -5,8 +5,6 @@ artifacts/
 **/artifacts/
 cache/
 **/cache/
-out/
-**/out/
 cache_forge/
 **/cache_forge/
 typechain-types/
@@ -24,6 +22,7 @@ dualpath_network/data/
 dualpath_network/e2e/
 *.sqlite
 *.db
+results/
 
 # editor and OS noise
 .DS_Store
@@ -40,7 +39,7 @@ Thumbs.db
 __pycache__/
 *.pyc
 
-# papers and experiment material kept out of the code repository
+# keep the papers and experiment material out of the code repository
 paper/
 Experiment/
 figure/
